@@ -1,0 +1,9 @@
+dist/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.env
+out/
+*.swp
+.DS_Store

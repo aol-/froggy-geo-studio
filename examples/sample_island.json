@@ -1,0 +1,40 @@
+{
+  "name": "Pixel 11 Pro Sample Island (24 Ornamentals)",
+  "device": "pixel-11-pro",
+  "calibration": {
+    "cx": 672,
+    "cy": 1360,
+    "sx": 450,
+    "sy": 225,
+    "house": { "u": -0.18, "v": -0.18, "r": 0.23 },
+    "stash": { "u": 0.62, "v": -0.32, "r": 0.14, "buffer": 0.06 },
+    "bottom_drawer_y": 2240,
+    "top_header_y": 260
+  },
+  "items": [
+    { "uid": "lamp_1", "item_id": "lamp_post", "placed": true, "u": 0.35, "v": -0.60 },
+    { "uid": "lamp_2", "item_id": "lamp_post", "placed": true, "u": 0.72, "v": 0.05 },
+    { "uid": "lamp_3", "item_id": "lamp_post", "placed": true, "u": -0.58, "v": 0.22 },
+    { "uid": "lamp_4", "item_id": "lamp_post", "placed": true, "u": 0.12, "v": 0.56 },
+    { "uid": "owl_1", "item_id": "owl_statue", "placed": true, "u": 0.42, "v": -0.08 },
+    { "uid": "owl_2", "item_id": "owl_statue", "placed": true, "u": -0.45, "v": 0.45 },
+    { "uid": "fox_1", "item_id": "fox_shrine", "placed": true, "u": 0.18, "v": -0.55 },
+    { "uid": "chess_1", "item_id": "chessboard", "placed": true, "u": -0.52, "v": -0.52 },
+    { "uid": "apple_1", "item_id": "apple_tree", "placed": true, "u": -0.68, "v": -0.15 },
+    { "uid": "apple_2", "item_id": "apple_tree", "placed": true, "u": 0.55, "v": 0.48 },
+    { "uid": "fir_1", "item_id": "potted_fir_tree", "placed": true, "u": -0.10, "v": 0.70 },
+    { "uid": "fir_2", "item_id": "potted_fir_tree", "placed": true, "u": 0.52, "v": -0.60 },
+    { "uid": "moon_1", "item_id": "moonflower", "placed": true, "u": -0.32, "v": 0.25 },
+    { "uid": "moon_2", "item_id": "moonflower", "placed": true, "u": -0.12, "v": 0.32 },
+    { "uid": "moon_3", "item_id": "moonflower", "placed": true, "u": 0.22, "v": 0.18 },
+    { "uid": "moon_4", "item_id": "moonflower", "placed": true, "u": 0.36, "v": 0.34 },
+    { "uid": "fern_1", "item_id": "glowing_fern", "placed": true, "u": -0.48, "v": 0.05 },
+    { "uid": "fern_2", "item_id": "glowing_fern", "placed": true, "u": 0.14, "v": -0.22 },
+    { "uid": "sun_1", "item_id": "sunflower", "placed": true, "u": 0.38, "v": -0.42 },
+    { "uid": "sun_2", "item_id": "sunflower", "placed": true, "u": -0.25, "v": -0.64 },
+    { "uid": "path_1", "item_id": "stone_path", "placed": true, "u": -0.02, "v": 0.12 },
+    { "uid": "path_2", "item_id": "stone_path", "placed": true, "u": 0.14, "v": 0.04 },
+    { "uid": "path_3", "item_id": "stone_path", "placed": false },
+    { "uid": "path_4", "item_id": "stone_path", "placed": false }
+  ]
+}

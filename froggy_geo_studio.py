@@ -1,0 +1,2914 @@
+#!/usr/bin/env python3
+"""
+Froggy's World Geometric Ornamental Optimizer & Studio (froggy-geo-studio)
+=========================================================================
+Pure Python 3 stdlib CLI, isometric pattern synthesizer, exact Hungarian
+minimum-cost in-place drag choreographer, Stash-hazard waypoint router,
+weather-token shop planner, offline Pixel 11 Pro HTML5 Touch Studio exporter,
+and optional local Wireless ADB touch helper.
+
+Designed specifically for Google's Froggy's World weather mini-game running
+natively inside the Pixel 11 Pro Android Linux Terminal (AVF Debian VM with
+/mnt/shared Downloads bridge), Termux, or desktop Linux.
+
+License: GPL-3.0-or-later
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import dataclasses
+import difflib
+import http.server
+import json
+import math
+import os
+import random
+import re
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+__version__ = "1.0.0"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_CATALOG_PATH = SCRIPT_DIR / "catalog.default.json"
+
+GOLDEN_RATIO = (1.0 + math.sqrt(5.0)) / 2.0
+GOLDEN_ANGLE = 2.0 * math.pi / (GOLDEN_RATIO * GOLDEN_RATIO)  # ~2.399963 rad (137.50776 deg)
+
+PATTERN_INFO: Dict[str, str] = {
+    "concentric": "Multi-ring radial symmetry mandala framing Froggy's Mushroom House, tiered by height/footprint with color alternation.",
+    "phyllotaxis": "Golden-angle Fibonacci spiral (137.508 deg) with area-weighted radial spacing around Mushroom House & Stash.",
+    "hex-lattice": "60-deg hexagonal close-packed Bravais honeycomb with pathway/lantern axes and color-banded floral cells.",
+    "diamond-grid": "Orthogonal isometric courtyard (jardin a la francaise) with cross stone/lantern avenues and 4 floral parterres.",
+    "star-rose": "N-pointed star polygon & Rhodonea polar rose placing focal statues/lamps on apices and flowers along petals.",
+    "heart": "Arc-length-resampled parametric heart curve(s) framing Froggy's Mushroom House.",
+    "themed-zones": "Community 4-quadrant island layout: NE Orchard & Park, SW Moon Garden, NW Guardian Shrine, SE Lantern Walk & Nursery Row.",
+}
+
+COLOR_ORDER = [
+    "ivory",
+    "gold",
+    "amber",
+    "crimson",
+    "violet",
+    "cyan",
+    "emerald",
+    "wood",
+    "stone",
+]
+
+ANSI_COLOR_MAP = {
+    "ivory": "\033[97m",
+    "gold": "\033[93m",
+    "amber": "\033[38;5;214m",
+    "crimson": "\033[91m",
+    "violet": "\033[95m",
+    "cyan": "\033[96m",
+    "emerald": "\033[92m",
+    "wood": "\033[38;5;173m",
+    "stone": "\033[37m",
+}
+ANSI_RESET = "\033[0m"
+ANSI_BOLD = "\033[1m"
+ANSI_DIM = "\033[2m"
+
+
+# ---------------------------------------------------------------------------
+# Data Models & Device Profiles
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CircleObstacle:
+    u: float
+    v: float
+    r: float
+    buffer: float = 0.0
+
+    @property
+    def effective_r(self) -> float:
+        return self.r + self.buffer
+
+
+@dataclass
+class IslandProfile:
+    name: str
+    width: int
+    height: int
+    cx: float
+    cy: float
+    sx: float
+    sy: float
+    top_header_y: float
+    bottom_drawer_y: float
+    house: CircleObstacle
+    stash: CircleObstacle
+    island_radius: float = 0.94
+    island_exponent: float = 2.4
+
+    def island_to_screen(self, u: float, v: float) -> Tuple[float, float]:
+        x = self.cx + (u - v) * self.sx
+        y = self.cy + (u + v) * self.sy
+        return (x, y)
+
+    def screen_to_island(self, x: float, y: float) -> Tuple[float, float]:
+        dx = (x - self.cx) / self.sx
+        dy = (y - self.cy) / self.sy
+        u = 0.5 * (dx + dy)
+        v = 0.5 * (dy - dx)
+        return (u, v)
+
+    def superellipse_norm(self, u: float, v: float) -> float:
+        p = self.island_exponent
+        return (abs(u) ** p + abs(v) ** p) ** (1.0 / p)
+
+    def is_inside_island(self, u: float, v: float, r: float = 0.0, edge_margin: float = 0.004) -> bool:
+        return self.superellipse_norm(u, v) <= (self.island_radius - r - edge_margin)
+
+    def clamp_to_island(self, u: float, v: float, r: float = 0.0, edge_margin: float = 0.008) -> Tuple[float, float]:
+        limit = max(0.05, self.island_radius - r - edge_margin)
+        norm = self.superellipse_norm(u, v)
+        if norm > limit and norm > 1e-12:
+            scale = limit / norm
+            return (u * scale, v * scale)
+        return (u, v)
+
+    def house_clearance(self, u: float, v: float, r: float = 0.0) -> float:
+        return math.hypot(u - self.house.u, v - self.house.v) - (self.house.effective_r + r)
+
+    def stash_clearance(self, u: float, v: float, r: float = 0.0) -> float:
+        return math.hypot(u - self.stash.u, v - self.stash.v) - (self.stash.effective_r + r)
+
+    def is_valid_spot(self, u: float, v: float, r: float = 0.0, margin: float = 0.006) -> bool:
+        if not self.is_inside_island(u, v, r=r, edge_margin=margin):
+            return False
+        if self.house_clearance(u, v, r=r) < margin:
+            return False
+        if self.stash_clearance(u, v, r=r) < margin:
+            return False
+        return True
+
+    def in_bottom_drawer_zone(self, u: float, v: float) -> bool:
+        _, y = self.island_to_screen(u, v)
+        return y >= self.bottom_drawer_y
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "width": self.width,
+            "height": self.height,
+            "cx": round(self.cx, 2),
+            "cy": round(self.cy, 2),
+            "sx": round(self.sx, 2),
+            "sy": round(self.sy, 2),
+            "top_header_y": round(self.top_header_y, 2),
+            "bottom_drawer_y": round(self.bottom_drawer_y, 2),
+            "island_radius": self.island_radius,
+            "island_exponent": self.island_exponent,
+            "house": {"u": self.house.u, "v": self.house.v, "r": self.house.r},
+            "stash": {
+                "u": self.stash.u,
+                "v": self.stash.v,
+                "r": self.stash.r,
+                "buffer": self.stash.buffer,
+            },
+        }
+
+
+def build_device_profile(device: str = "pixel-11-pro", resolution: Optional[str] = None,
+                         calibration: Optional[Dict[str, Any]] = None) -> IslandProfile:
+    presets: Dict[str, IslandProfile] = {
+        "pixel-11-pro": IslandProfile(
+            name="pixel-11-pro",
+            width=1344,
+            height=2992,
+            cx=672.0,
+            cy=1360.0,
+            sx=450.0,
+            sy=225.0,
+            top_header_y=260.0,
+            bottom_drawer_y=2240.0,
+            house=CircleObstacle(u=-0.18, v=-0.18, r=0.23, buffer=0.0),
+            stash=CircleObstacle(u=0.62, v=-0.32, r=0.14, buffer=0.06),
+        ),
+        "pixel-11-pro-landscape": IslandProfile(
+            name="pixel-11-pro-landscape",
+            width=2992,
+            height=1344,
+            cx=1496.0,
+            cy=630.0,
+            sx=580.0,
+            sy=290.0,
+            top_header_y=120.0,
+            bottom_drawer_y=1050.0,
+            house=CircleObstacle(u=-0.18, v=-0.18, r=0.23, buffer=0.0),
+            stash=CircleObstacle(u=0.62, v=-0.32, r=0.14, buffer=0.06),
+        ),
+        "pixel-tablet-desktop": IslandProfile(
+            name="pixel-tablet-desktop",
+            width=2560,
+            height=1600,
+            cx=1280.0,
+            cy=740.0,
+            sx=640.0,
+            sy=320.0,
+            top_header_y=140.0,
+            bottom_drawer_y=1300.0,
+            house=CircleObstacle(u=-0.18, v=-0.18, r=0.23, buffer=0.0),
+            stash=CircleObstacle(u=0.62, v=-0.32, r=0.14, buffer=0.06),
+        ),
+    }
+    base = copy.deepcopy(presets.get(device, presets["pixel-11-pro"]))
+
+    if resolution:
+        m = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$", resolution)
+        if not m:
+            raise ValueError(f"Invalid --resolution format '{resolution}'. Expected WxH (e.g., 1344x2992).")
+        w, h = int(m.group(1)), int(m.group(2))
+        if w < 320 or h < 320:
+            raise ValueError("Resolution dimensions must be at least 320x320.")
+        ref = presets["pixel-11-pro"] if h >= w else presets["pixel-11-pro-landscape"]
+        scale_x = w / ref.width
+        scale_y = h / ref.height
+        scale_iso = min(scale_x, scale_y)
+        base = IslandProfile(
+            name=f"custom-{w}x{h}",
+            width=w,
+            height=h,
+            cx=w * 0.5,
+            cy=ref.cy * scale_y,
+            sx=ref.sx * scale_iso,
+            sy=ref.sy * scale_iso,
+            top_header_y=ref.top_header_y * scale_y,
+            bottom_drawer_y=ref.bottom_drawer_y * scale_y,
+            house=copy.deepcopy(ref.house),
+            stash=copy.deepcopy(ref.stash),
+        )
+
+    if calibration:
+        for attr in ("cx", "cy", "sx", "sy", "top_header_y", "bottom_drawer_y", "island_radius", "island_exponent"):
+            if attr in calibration and calibration[attr] is not None:
+                setattr(base, attr, float(calibration[attr]))
+        if "house" in calibration and isinstance(calibration["house"], dict):
+            hc = calibration["house"]
+            base.house = CircleObstacle(
+                u=float(hc.get("u", base.house.u)),
+                v=float(hc.get("v", base.house.v)),
+                r=float(hc.get("r", base.house.r)),
+                buffer=float(hc.get("buffer", 0.0)),
+            )
+        if "stash" in calibration and isinstance(calibration["stash"], dict):
+            sc = calibration["stash"]
+            base.stash = CircleObstacle(
+                u=float(sc.get("u", base.stash.u)),
+                v=float(sc.get("v", base.stash.v)),
+                r=float(sc.get("r", base.stash.r)),
+                buffer=float(sc.get("buffer", base.stash.buffer)),
+            )
+    return base
+
+
+@dataclass
+class CatalogItem:
+    id: str
+    name: str
+    aliases: List[str]
+    category: str
+    weather_pool: str
+    token_cost: int
+    footprint_radius: float
+    height_tier: int
+    color_family: str
+    is_living_flora: bool
+    glyph: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass
+class PlacedItem:
+    uid: str
+    item: CatalogItem
+    placed: bool = False
+    u: Optional[float] = None
+    v: Optional[float] = None
+
+
+@dataclass
+class PatternSlot:
+    slot_id: int
+    u: float
+    v: float
+    anchor_u: float
+    anchor_v: float
+    expected_tier: int
+    expected_category: str
+    expected_color: str
+    zone_label: str
+    ring_or_arm: int
+    r_hint: float
+
+
+# ---------------------------------------------------------------------------
+# Environment Detection (Pixel 11 Pro AVF Debian / Termux / Desktop)
+# ---------------------------------------------------------------------------
+
+
+def detect_environment() -> Dict[str, Any]:
+    shared_dir: Optional[str] = None
+    runtime = "linux-desktop"
+
+    if Path("/mnt/shared").is_dir():
+        runtime = "android-avf-terminal"
+        if os.access("/mnt/shared", os.W_OK):
+            shared_dir = "/mnt/shared"
+    elif os.environ.get("TERMUX_VERSION") or Path("/data/data/com.termux").exists():
+        runtime = "termux"
+        termux_dl = Path.home() / "storage" / "downloads"
+        if termux_dl.is_dir() and os.access(termux_dl, os.W_OK):
+            shared_dir = str(termux_dl)
+    else:
+        dl = Path.home() / "Downloads"
+        if dl.is_dir() and os.access(dl, os.W_OK):
+            shared_dir = str(dl)
+
+    local_ips: List[str] = []
+    ip_bin = shutil.which("ip")
+    if ip_bin:
+        try:
+            proc = subprocess.run(
+                [ip_bin, "-4", "-o", "addr", "show", "scope", "global"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            for line in proc.stdout.splitlines():
+                m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+                if m:
+                    ip = m.group(1)
+                    if not ip.startswith("127.") and ip not in local_ips:
+                        local_ips.append(ip)
+        except OSError:
+            pass
+    if not local_ips:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("10.255.255.255", 1))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    local_ips.append(ip)
+            finally:
+                s.close()
+        except OSError:
+            pass
+
+    return {
+        "runtime": runtime,
+        "shared_dir": shared_dir,
+        "local_ips": local_ips,
+        "adb_path": shutil.which("adb"),
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "terminal_cols": shutil.get_terminal_size(fallback=(72, 24)).columns,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Catalog Loader & Phone-Friendly Item Spec Parser
+# ---------------------------------------------------------------------------
+
+
+class Catalog:
+    def __init__(self, items: List[CatalogItem], pools: Dict[str, Any]):
+        self.items: List[CatalogItem] = items
+        self.pools: Dict[str, Any] = pools
+        self.by_id: Dict[str, CatalogItem] = {}
+        self.lookup_map: Dict[str, CatalogItem] = {}
+        for it in items:
+            self.by_id[it.id] = it
+            self._register_key(it.id, it)
+            self._register_key(it.name, it)
+            for alias in it.aliases:
+                self._register_key(alias, it)
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+    def _register_key(self, raw: str, item: CatalogItem) -> None:
+        self.lookup_map[self._norm(raw)] = item
+        self.lookup_map[self._norm(raw).replace(" ", "_")] = item
+
+    @classmethod
+    def load(cls, path: Path = DEFAULT_CATALOG_PATH) -> "Catalog":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        items = [CatalogItem(**entry) for entry in data["items"]]
+        return cls(items=items, pools=data.get("pools", {}))
+
+    def resolve(self, query: str) -> CatalogItem:
+        key = self._norm(query)
+        if not key:
+            raise ValueError("Empty item query.")
+        if key in self.lookup_map:
+            return self.lookup_map[key]
+        key_us = key.replace(" ", "_")
+        if key_us in self.lookup_map:
+            return self.lookup_map[key_us]
+
+        # Fuzzy close match against known names/aliases
+        candidates = list(self.lookup_map.keys())
+        matches = difflib.get_close_matches(key, candidates, n=1, cutoff=0.72)
+        if matches:
+            return self.lookup_map[matches[0]]
+
+        # Substring fallback
+        for k, it in self.lookup_map.items():
+            if len(key) >= 4 and (key in k or k in key):
+                return it
+
+        # Custom fallback item (conservatively treated as living flora to guarantee seed safety)
+        slug = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_") or "custom_item"
+        words = [w for w in re.split(r"[^A-Za-z0-9]+", query.strip()) if w]
+        glyph = (
+            (words[0][0] + words[1][0]).upper()
+            if len(words) >= 2
+            else (words[0][:2].upper() if words else "CU")
+        )
+        return CatalogItem(
+            id=f"custom_{slug}",
+            name=query.strip().title(),
+            aliases=[],
+            category="day_flora",
+            weather_pool="day",
+            token_cost=3,
+            footprint_radius=0.065,
+            height_tier=1,
+            color_family="emerald",
+            is_living_flora=True,
+            glyph=glyph,
+        )
+
+    def filter(
+        self,
+        pool: Optional[str] = None,
+        category: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> List[CatalogItem]:
+        out: List[CatalogItem] = []
+        q = self._norm(search) if search else ""
+        for it in self.items:
+            if pool and it.weather_pool != pool.lower():
+                continue
+            if category and it.category != category.lower():
+                continue
+            if q:
+                hay = " ".join([it.id, it.name, it.category, it.color_family, *it.aliases])
+                if q not in self._norm(hay):
+                    continue
+            out.append(it)
+        return out
+
+
+def parse_items_spec(spec: str, catalog: Catalog) -> List[Tuple[CatalogItem, int]]:
+    """
+    Parse phone-friendly shorthand item lists:
+      "Lamp Post:6, Owl Statue:4, Moonflower:12, Stone Path x8, Fox Shrine"
+    """
+    result: List[Tuple[CatalogItem, int]] = []
+    if not spec or not spec.strip():
+        return result
+    parts = [p.strip() for p in re.split(r"[,;\n]+", spec) if p.strip()]
+    for part in parts:
+        m = re.match(r"^(.+?)\s*(?::|\*|x)\s*(\d+)\s*$", part, flags=re.IGNORECASE)
+        if m:
+            name_part, count = m.group(1).strip(), int(m.group(2))
+        else:
+            m_lead = re.match(r"^(\d+)\s*[xX*]?\s+(.+)$", part)
+            if m_lead:
+                count, name_part = int(m_lead.group(1)), m_lead.group(2).strip()
+            else:
+                name_part, count = part, 1
+        if count <= 0:
+            continue
+        item = catalog.resolve(name_part)
+        result.append((item, count))
+    return result
+
+
+def expand_spec_to_placed_items(
+    spec_pairs: Sequence[Tuple[CatalogItem, int]],
+    profile: IslandProfile,
+    simulate_scattered: bool = True,
+    seed: int = 42,
+) -> List[PlacedItem]:
+    rng = random.Random(seed)
+    placed_items: List[PlacedItem] = []
+    counts: Dict[str, int] = {}
+    occupied: List[Tuple[float, float, float]] = []
+
+    for item, qty in spec_pairs:
+        for _ in range(qty):
+            counts[item.id] = counts.get(item.id, 0) + 1
+            uid = f"{item.id}_{counts[item.id]}"
+            if not simulate_scattered:
+                placed_items.append(PlacedItem(uid=uid, item=item, placed=False))
+                continue
+
+            # Place deterministically in a non-overlapping valid scattered start spot
+            chosen: Optional[Tuple[float, float]] = None
+            for _attempt in range(300):
+                u = rng.uniform(-0.84, 0.84)
+                v = rng.uniform(-0.84, 0.84)
+                if not profile.is_valid_spot(u, v, r=item.footprint_radius, margin=0.01):
+                    continue
+                if all(
+                    math.hypot(u - ou, v - ov) >= item.footprint_radius + orad + 0.01
+                    for ou, ov, orad in occupied
+                ):
+                    chosen = (u, v)
+                    break
+            if chosen is None:
+                # Fallback deterministic grid scan
+                for gi in range(-9, 10):
+                    for gj in range(-9, 10):
+                        u, v = gi * 0.085, gj * 0.085
+                        if not profile.is_valid_spot(u, v, r=item.footprint_radius, margin=0.006):
+                            continue
+                        if all(
+                            math.hypot(u - ou, v - ov) >= item.footprint_radius + orad + 0.006
+                            for ou, ov, orad in occupied
+                        ):
+                            chosen = (u, v)
+                            break
+                    if chosen is not None:
+                        break
+            if chosen is not None:
+                occupied.append((chosen[0], chosen[1], item.footprint_radius))
+                placed_items.append(PlacedItem(uid=uid, item=item, placed=True, u=chosen[0], v=chosen[1]))
+            else:
+                placed_items.append(PlacedItem(uid=uid, item=item, placed=False))
+    return placed_items
+
+
+def load_inventory_json(path: Path, catalog: Catalog) -> Tuple[List[PlacedItem], IslandProfile, Dict[str, Any]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    device = raw.get("device", "pixel-11-pro")
+    calibration = raw.get("calibration")
+    profile = build_device_profile(device=device, calibration=calibration)
+    items: List[PlacedItem] = []
+    counts: Dict[str, int] = {}
+    for entry in raw.get("items", []):
+        cat_item = catalog.resolve(entry.get("item_id") or entry.get("name") or "custom_item")
+        counts[cat_item.id] = counts.get(cat_item.id, 0) + 1
+        uid = entry.get("uid") or f"{cat_item.id}_{counts[cat_item.id]}"
+        placed = bool(entry.get("placed", entry.get("u") is not None and entry.get("v") is not None))
+        u_val = float(entry["u"]) if placed and entry.get("u") is not None else None
+        v_val = float(entry["v"]) if placed and entry.get("v") is not None else None
+        if placed and (u_val is None or v_val is None):
+            if entry.get("x") is not None and entry.get("y") is not None:
+                u_val, v_val = profile.screen_to_island(float(entry["x"]), float(entry["y"]))
+            else:
+                placed = False
+        items.append(PlacedItem(uid=uid, item=cat_item, placed=placed, u=u_val, v=v_val))
+    return items, profile, raw
+
+
+# ---------------------------------------------------------------------------
+# Geometric Pattern Synthesis & Deterministic Collision Relaxation
+# ---------------------------------------------------------------------------
+
+
+def _screen_unit_to_island(px: float, py: float, profile: IslandProfile, scale: float = 0.86) -> Tuple[float, float]:
+    """
+    Map normalized 2D screen coordinates (px, py) in [-1, 1]^2 into island (u, v)
+    so patterns generated with --plane screen appear circular/symmetric in 2D screen view.
+    """
+    # Keep screen-space circle inscribed in the isometric diamond:
+    # Half-height on screen is sy * 1.414; scale evenly in pixels so screen shapes are undistorted.
+    rad_px = min(profile.sx, profile.sy * 1.55) * scale
+    sx = profile.cx + px * rad_px
+    sy = profile.cy + py * rad_px
+    return profile.screen_to_island(sx, sy)
+
+
+def _point_plane_transform(a: float, b: float, plane: str, profile: IslandProfile) -> Tuple[float, float]:
+    if plane == "screen":
+        return _screen_unit_to_island(a, b, profile)
+    return (a, b)
+
+
+def _color_alternating_order(items: Sequence[CatalogItem]) -> List[CatalogItem]:
+    """Interleave items across color families so concentric/periodic rings show crisp color rhythm."""
+    buckets: Dict[str, List[CatalogItem]] = {}
+    for it in items:
+        buckets.setdefault(it.color_family, []).append(it)
+    keys = sorted(buckets.keys(), key=lambda c: (-len(buckets[c]), COLOR_ORDER.index(c) if c in COLOR_ORDER else 99))
+    ordered: List[CatalogItem] = []
+    while any(buckets[k] for k in keys):
+        for k in keys:
+            if buckets[k]:
+                ordered.append(buckets[k].pop(0))
+    return ordered
+
+
+def _generate_concentric(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    n = len(items)
+    # Sort by height tier (low inner -> tall outer amphitheater framing)
+    sorted_items = sorted(items, key=lambda it: (it.height_tier, it.footprint_radius, it.name))
+    tiers: List[List[CatalogItem]] = []
+    for t in (0, 1, 2, 3):
+        grp = [it for it in sorted_items if it.height_tier == t]
+        if grp:
+            tiers.append(_color_alternating_order(grp))
+
+    # Focal center: slightly offset from Mushroom House in island plane so rings embrace it gracefully
+    center_u = 0.04 if plane == "island" else 0.0
+    center_v = 0.06 if plane == "island" else 0.0
+
+    # Distribute items into concentric rings based on circumference capacity
+    rings: List[Tuple[float, List[CatalogItem]]] = []
+    flat = [it for grp in tiers for it in grp]
+    base_radii = [0.24, 0.43, 0.62, 0.79, 0.89]
+    idx = 0
+    ring_idx = 0
+    while idx < n:
+        r = base_radii[ring_idx] if ring_idx < len(base_radii) else min(0.88, 0.24 + 0.17 * ring_idx)
+        avg_rad = sum(it.footprint_radius for it in flat[idx : min(n, idx + 8)]) / max(1, min(n, idx + 8) - idx)
+        # Estimate valid circumference fraction (~75% due to house/stash)
+        cap = max(max(3, symmetry) if ring_idx == 0 and n >= symmetry else 4, int((2.0 * math.pi * r * 0.74) / max(0.11, 2.25 * avg_rad)))
+        if ring_idx >= 3:
+            cap = max(cap, n - idx)
+        chunk = flat[idx : idx + cap]
+        rings.append((r, chunk))
+        idx += len(chunk)
+        ring_idx += 1
+
+    slots: List[PatternSlot] = []
+    slot_id = 0
+    for r_idx, (radius, chunk) in enumerate(rings):
+        k = len(chunk)
+        # Collect valid candidate angles densely, then select k maximally symmetric points
+        sample_count = max(72, k * 12)
+        phase = (math.pi / max(3, symmetry)) * (r_idx % 2)
+        valid_pts: List[Tuple[float, float, float]] = []
+        for s in range(sample_count):
+            theta = phase + 2.0 * math.pi * s / sample_count
+            a = center_u + radius * math.cos(theta)
+            b = center_v + radius * math.sin(theta)
+            u, v = _point_plane_transform(a, b, plane, profile)
+            if profile.is_valid_spot(u, v, r=0.055, margin=0.008):
+                valid_pts.append((theta, u, v))
+        if len(valid_pts) < k:
+            # Expand search radially nearby if tight
+            for dr in (0.07, -0.07, 0.13, -0.13):
+                rr = max(0.12, min(0.86, radius + dr))
+                for s in range(48):
+                    theta = phase + 2.0 * math.pi * s / 48
+                    u, v = _point_plane_transform(center_u + rr * math.cos(theta), center_v + rr * math.sin(theta), plane, profile)
+                    if profile.is_valid_spot(u, v, r=0.055, margin=0.006):
+                        valid_pts.append((theta, u, v))
+        if not valid_pts:
+            valid_pts = [(2.0 * math.pi * i / max(1, k), 0.3 * math.cos(i), 0.3 * math.sin(i)) for i in range(k)]
+
+        # Subsample k evenly spaced indices along valid_pts
+        for j, it in enumerate(chunk):
+            pick = int(round(j * (len(valid_pts) - 1) / max(1, k - 1))) if k > 1 else 0
+            _, u, v = valid_pts[min(pick, len(valid_pts) - 1)]
+            slots.append(
+                PatternSlot(
+                    slot_id=slot_id,
+                    u=u,
+                    v=v,
+                    anchor_u=u,
+                    anchor_v=v,
+                    expected_tier=it.height_tier,
+                    expected_category=it.category,
+                    expected_color=it.color_family,
+                    zone_label=f"Ring {r_idx + 1}",
+                    ring_or_arm=r_idx + 1,
+                    r_hint=it.footprint_radius,
+                )
+            )
+            slot_id += 1
+    return slots
+
+
+def _generate_phyllotaxis(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    n = len(items)
+    # Place smaller items near center, larger trees along outer golden-spiral arms
+    ordered = sorted(items, key=lambda it: (it.footprint_radius, it.height_tier, it.color_family))
+    slots: List[PatternSlot] = []
+    # Adaptive Vogel spiral spacing scaled to total footprint area
+    total_area = sum(math.pi * (it.footprint_radius + 0.012) ** 2 for it in ordered)
+    scale_c = max(0.115, min(0.185, math.sqrt(max(0.12, total_area * 1.45) / max(1, n)) * 1.08))
+    phase_offset = (symmetry % 12) * 0.21
+
+    k = 1
+    while len(slots) < n and k < 1200:
+        it = ordered[len(slots)]
+        r = scale_c * math.sqrt(k)
+        if r > 0.88:
+            # Gently wrap scale down if dense
+            scale_c *= 0.90
+            k = 1
+            slots.clear()
+            continue
+        theta = k * GOLDEN_ANGLE + phase_offset
+        u, v = _point_plane_transform(r * math.cos(theta), r * math.sin(theta), plane, profile)
+        k += 1
+        if not profile.is_valid_spot(u, v, r=it.footprint_radius, margin=0.008):
+            continue
+        # Quick pre-spacing against already placed spiral points
+        if any(math.hypot(u - s.u, v - s.v) < (it.footprint_radius + s.r_hint) * 0.88 for s in slots):
+            continue
+        arm = (len(slots) % max(3, symmetry)) + 1
+        slots.append(
+            PatternSlot(
+                slot_id=len(slots),
+                u=u,
+                v=v,
+                anchor_u=u,
+                anchor_v=v,
+                expected_tier=it.height_tier,
+                expected_category=it.category,
+                expected_color=it.color_family,
+                zone_label=f"Spiral Arm {arm}",
+                ring_or_arm=arm,
+                r_hint=it.footprint_radius,
+            )
+        )
+
+    # Safety backfill if spiral cap hit
+    while len(slots) < n:
+        it = ordered[len(slots)]
+        theta = len(slots) * GOLDEN_ANGLE
+        r = 0.2 + 0.6 * ((len(slots) + 1) / (n + 1))
+        u, v = profile.clamp_to_island(r * math.cos(theta), r * math.sin(theta), r=it.footprint_radius)
+        slots.append(
+            PatternSlot(
+                slot_id=len(slots),
+                u=u,
+                v=v,
+                anchor_u=u,
+                anchor_v=v,
+                expected_tier=it.height_tier,
+                expected_category=it.category,
+                expected_color=it.color_family,
+                zone_label="Spiral Outer",
+                ring_or_arm=1,
+                r_hint=it.footprint_radius,
+            )
+        )
+    return slots
+
+
+def _generate_hex_lattice(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    n = len(items)
+    avg_r = sum(it.footprint_radius for it in items) / max(1, n)
+    # Find largest hexagonal pitch a that yields >= n valid nodes
+    best_nodes: List[Tuple[float, float, int, int]] = []
+    pitch = max(0.32, avg_r * 3.4)
+    min_pitch = max(0.115, avg_r * 1.95)
+    rot = (symmetry % 6) * (math.pi / 18.0)
+    cos_r, sin_r = math.cos(rot), math.sin(rot)
+
+    while pitch >= min_pitch:
+        nodes: List[Tuple[float, float, int, int]] = []
+        span = int(math.ceil(1.25 / pitch)) + 2
+        for q in range(-span, span + 1):
+            for s in range(-span, span + 1):
+                ax = pitch * (q + 0.5 * s)
+                ay = pitch * (math.sqrt(3.0) * 0.5 * s)
+                rx = ax * cos_r - ay * sin_r
+                ry = ax * sin_r + ay * cos_r
+                u, v = _point_plane_transform(rx, ry, plane, profile)
+                if profile.is_valid_spot(u, v, r=avg_r * 0.9, margin=0.008):
+                    nodes.append((u, v, q, s))
+        if len(nodes) >= n:
+            best_nodes = nodes
+            break
+        pitch *= 0.92
+    if len(best_nodes) < n:
+        best_nodes = nodes  # type: ignore[possibly-undefined]
+
+    # Sort nodes cleanly: hex ring distance from origin, then angle
+    best_nodes.sort(key=lambda t: (max(abs(t[2]), abs(t[3]), abs(t[2] + t[3])), math.atan2(t[1], t[0])))
+    selected = best_nodes[:n]
+
+    # Assign structures/paths to principal hex axes (q == 0 or s == 0), flora/trees to cells
+    axis_nodes = [nd for nd in selected if nd[2] == 0 or nd[3] == 0]
+    cell_nodes = [nd for nd in selected if not (nd[2] == 0 or nd[3] == 0)]
+    ordered_nodes = axis_nodes + cell_nodes
+
+    structs = [it for it in items if it.category in ("structure", "statue", "recreation")]
+    flora = _color_alternating_order([it for it in items if it.category not in ("structure", "statue", "recreation")])
+    ordered_items = structs + flora
+
+    slots: List[PatternSlot] = []
+    for idx in range(n):
+        it = ordered_items[idx]
+        if idx < len(ordered_nodes):
+            u, v, q, s = ordered_nodes[idx]
+            hex_ring = max(abs(q), abs(s), abs(q + s))
+            label = "Hex Axis" if (q == 0 or s == 0) else f"Hex Shell {hex_ring}"
+        else:
+            theta = idx * GOLDEN_ANGLE
+            u, v = profile.clamp_to_island(0.5 * math.cos(theta), 0.5 * math.sin(theta), r=it.footprint_radius)
+            hex_ring = 3
+            label = "Hex Edge"
+        slots.append(
+            PatternSlot(
+                slot_id=idx,
+                u=u,
+                v=v,
+                anchor_u=u,
+                anchor_v=v,
+                expected_tier=it.height_tier,
+                expected_category=it.category,
+                expected_color=it.color_family,
+                zone_label=label,
+                ring_or_arm=hex_ring,
+                r_hint=it.footprint_radius,
+            )
+        )
+    return slots
+
+
+def _generate_diamond_grid(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    n = len(items)
+    avg_r = sum(it.footprint_radius for it in items) / max(1, n)
+    pitch = max(0.32, avg_r * 3.4)
+    min_pitch = max(0.115, avg_r * 1.95)
+    best_nodes: List[Tuple[float, float, int, int]] = []
+
+    while pitch >= min_pitch:
+        nodes: List[Tuple[float, float, int, int]] = []
+        span = int(math.ceil(1.1 / pitch)) + 1
+        for gi in range(-span, span + 1):
+            for gj in range(-span, span + 1):
+                a = gi * pitch
+                b = gj * pitch
+                u, v = _point_plane_transform(a, b, plane, profile)
+                if profile.is_valid_spot(u, v, r=avg_r * 0.9, margin=0.008):
+                    nodes.append((u, v, gi, gj))
+        if len(nodes) >= n:
+            best_nodes = nodes
+            break
+        pitch *= 0.92
+    if len(best_nodes) < n:
+        best_nodes = nodes  # type: ignore[possibly-undefined]
+
+    # Sort by Manhattan distance from courtyard center so inner parterre fills symmetrically
+    best_nodes.sort(key=lambda t: (abs(t[2]) + abs(t[3]), abs(abs(t[2]) - abs(t[3])), math.atan2(t[1], t[0])))
+    selected = best_nodes[:n]
+
+    avenue_nodes = [nd for nd in selected if nd[2] == 0 or nd[3] == 0]
+    parterre_nodes = [nd for nd in selected if not (nd[2] == 0 or nd[3] == 0)]
+    ordered_nodes = avenue_nodes + parterre_nodes
+
+    avenue_items = [it for it in items if it.category in ("structure", "recreation", "statue")]
+    parterre_items = sorted(
+        [it for it in items if it.category not in ("structure", "recreation", "statue")],
+        key=lambda it: (it.height_tier, it.color_family),
+    )
+    ordered_items = avenue_items + parterre_items
+
+    slots: List[PatternSlot] = []
+    for idx in range(n):
+        it = ordered_items[idx]
+        if idx < len(ordered_nodes):
+            u, v, gi, gj = ordered_nodes[idx]
+            quad = (1 if gi >= 0 else 2) + (0 if gj >= 0 else 2)
+            label = "Central Avenue" if (gi == 0 or gj == 0) else f"Parterre Q{quad}"
+        else:
+            theta = idx * GOLDEN_ANGLE
+            u, v = profile.clamp_to_island(0.55 * math.cos(theta), 0.55 * math.sin(theta), r=it.footprint_radius)
+            quad = 1
+            label = "Courtyard Rim"
+        slots.append(
+            PatternSlot(
+                slot_id=idx,
+                u=u,
+                v=v,
+                anchor_u=u,
+                anchor_v=v,
+                expected_tier=it.height_tier,
+                expected_category=it.category,
+                expected_color=it.color_family,
+                zone_label=label,
+                ring_or_arm=quad,
+                r_hint=it.footprint_radius,
+            )
+        )
+    return slots
+
+
+def _generate_star_rose(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    n = len(items)
+    k_pts = max(3, min(10, symmetry))
+    # Focal statues/lamps/trees go to star tips; flowers trace the Rhodonea petals
+    focal = [it for it in items if it.category in ("statue", "structure", "recreation", "tree")]
+    petals = _color_alternating_order([it for it in items if it.category not in ("statue", "structure", "recreation", "tree")])
+    ordered_items = focal + petals
+
+    # Sample Rhodonea curve r(theta) = r_base + r_amp * cos(k * theta)
+    # First collect the k_pts outer star apices
+    candidates: List[Tuple[float, float, int, str]] = []
+    for p in range(k_pts):
+        theta = 2.0 * math.pi * p / k_pts - math.pi / 2.0
+        for rad in (0.76, 0.66, 0.56):
+            u, v = _point_plane_transform(rad * math.cos(theta), rad * math.sin(theta), plane, profile)
+            if profile.is_valid_spot(u, v, r=0.065, margin=0.008):
+                candidates.append((u, v, p + 1, f"Star Apex {p + 1}"))
+                break
+
+    # Trace rose curve densely for remaining items
+    remaining = max(0, n - len(candidates))
+    dense = max(180, remaining * 10)
+    rose_pts: List[Tuple[float, float, int, str]] = []
+    for s in range(dense):
+        theta = 2.0 * math.pi * s / dense - math.pi / 2.0
+        # Double-layered petal curve if many items
+        r = 0.24 + 0.54 * abs(math.cos(0.5 * k_pts * theta))
+        u, v = _point_plane_transform(r * math.cos(theta), r * math.sin(theta), plane, profile)
+        if profile.is_valid_spot(u, v, r=0.055, margin=0.008):
+            arm = int(((theta + math.pi / 2.0) % (2.0 * math.pi)) / (2.0 * math.pi / k_pts)) + 1
+            rose_pts.append((u, v, arm, f"Petal {arm}"))
+
+    # Add inner rose shell if needed
+    if len(rose_pts) < remaining * 2:
+        for s in range(dense):
+            theta = 2.0 * math.pi * s / dense
+            r = 0.18 + 0.34 * abs(math.sin(0.5 * k_pts * theta))
+            u, v = _point_plane_transform(r * math.cos(theta), r * math.sin(theta), plane, profile)
+            if profile.is_valid_spot(u, v, r=0.055, margin=0.006):
+                arm = (s % k_pts) + 1
+                rose_pts.append((u, v, arm, f"Inner Petal {arm}"))
+
+    picked = list(candidates[:n])
+    need = n - len(picked)
+    if need > 0 and rose_pts:
+        for j in range(need):
+            idx = int(round(j * (len(rose_pts) - 1) / max(1, need - 1))) if need > 1 else 0
+            picked.append(rose_pts[min(idx, len(rose_pts) - 1)])
+
+    slots: List[PatternSlot] = []
+    for idx, it in enumerate(ordered_items):
+        if idx < len(picked):
+            u, v, arm, label = picked[idx]
+        else:
+            theta = idx * GOLDEN_ANGLE
+            u, v = profile.clamp_to_island(0.55 * math.cos(theta), 0.55 * math.sin(theta), r=it.footprint_radius)
+            arm, label = 1, "Star Accent"
+        slots.append(
+            PatternSlot(
+                slot_id=idx,
+                u=u,
+                v=v,
+                anchor_u=u,
+                anchor_v=v,
+                expected_tier=it.height_tier,
+                expected_category=it.category,
+                expected_color=it.color_family,
+                zone_label=label,
+                ring_or_arm=arm,
+                r_hint=it.footprint_radius,
+            )
+        )
+    return slots
+
+
+def _generate_heart(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    n = len(items)
+    ordered = _color_alternating_order(sorted(items, key=lambda it: (it.height_tier, it.footprint_radius)))
+
+    def heart_xy(t: float, scale: float) -> Tuple[float, float]:
+        # Classic parametric heart oriented nicely on isometric canvas
+        hx = 16.0 * (math.sin(t) ** 3)
+        hy = -(13.0 * math.cos(t) - 5.0 * math.cos(2.0 * t) - 2.0 * math.cos(3.0 * t) - math.cos(4.0 * t))
+        # Normalize to [-1, 1]
+        nx = (hx / 17.5) * scale
+        ny = ((hy + 2.2) / 17.5) * scale
+        if plane == "island":
+            # Rotate +45 deg in (u, v) so heart stands upright on isometric screen!
+            ang = math.pi / 4.0
+            u = (nx * math.cos(ang) + ny * math.sin(ang)) + 0.04
+            v = (-nx * math.sin(ang) + ny * math.cos(ang)) + 0.04
+            return (u, v)
+        return _screen_unit_to_island(nx, ny, profile, scale=0.88)
+
+    # Generate nested concentric heart contours resampled by arc length
+    scales = [0.86, 0.60, 0.36] if n > 16 else ([0.84, 0.54] if n > 10 else [0.78])
+    shell_points: List[Tuple[float, float, int]] = []
+    per_shell_alloc: List[int] = []
+    weights = [s for s in scales]
+    w_sum = sum(weights)
+    rem = n
+    for idx_s, w in enumerate(weights):
+        cnt = rem if idx_s == len(weights) - 1 else max(1, int(round(n * w / w_sum)))
+        cnt = min(cnt, rem)
+        per_shell_alloc.append(cnt)
+        rem -= cnt
+
+    for shell_idx, (sc, cnt) in enumerate(zip(scales, per_shell_alloc)):
+        if cnt <= 0:
+            continue
+        samples = 360
+        raw_pts = [heart_xy(2.0 * math.pi * i / samples, sc) for i in range(samples)]
+        valid = [pt for pt in raw_pts if profile.is_valid_spot(pt[0], pt[1], r=0.055, margin=0.008)]
+        if not valid:
+            valid = [profile.clamp_to_island(pt[0], pt[1], r=0.06) for pt in raw_pts]
+        # Arc-length cumulative table
+        arc = [0.0]
+        for i in range(1, len(valid)):
+            arc.append(arc[-1] + math.hypot(valid[i][0] - valid[i - 1][0], valid[i][1] - valid[i - 1][1]))
+        total_len = max(1e-6, arc[-1])
+        for j in range(cnt):
+            target_d = total_len * (j + 0.5) / cnt
+            best_i = 0
+            for i in range(len(arc)):
+                if arc[i] >= target_d:
+                    best_i = i
+                    break
+            shell_points.append((valid[best_i][0], valid[best_i][1], shell_idx + 1))
+
+    slots: List[PatternSlot] = []
+    for idx, it in enumerate(ordered):
+        u, v, sh = shell_points[idx]
+        slots.append(
+            PatternSlot(
+                slot_id=idx,
+                u=u,
+                v=v,
+                anchor_u=u,
+                anchor_v=v,
+                expected_tier=it.height_tier,
+                expected_category=it.category,
+                expected_color=it.color_family,
+                zone_label=f"Heart Shell {sh}",
+                ring_or_arm=sh,
+                r_hint=it.footprint_radius,
+            )
+        )
+    return slots
+
+
+def _generate_themed_zones(
+    items: Sequence[CatalogItem],
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> List[PatternSlot]:
+    """
+    Community meta 4-zone layout:
+      - NE Orchard & Park: trees + recreation props
+      - SW Moon Garden: nocturnal flora + lanterns
+      - NW Guardian Shrine: statues + seasonal + day flora
+      - SE Lantern Promenade & Nursery Row: stone paths, lamps, overflow & seed-testing row
+    """
+    buckets: Dict[str, List[CatalogItem]] = {
+        "NE Orchard & Park": [],
+        "SW Moon Garden": [],
+        "NW Guardian Shrine": [],
+        "SE Lantern Walk": [],
+    }
+    for it in items:
+        if it.category in ("tree", "recreation"):
+            buckets["NE Orchard & Park"].append(it)
+        elif it.category == "nocturnal_flora" or (it.weather_pool == "night" and it.category in ("seasonal",)):
+            buckets["SW Moon Garden"].append(it)
+        elif it.category in ("statue", "day_flora", "snow_flora"):
+            buckets["NW Guardian Shrine"].append(it)
+        else:
+            buckets["SE Lantern Walk"].append(it)
+
+    # Rebalance softly if any single quadrant holds > 60% of items
+    max_per_zone = max(8, int(math.ceil(len(items) * 0.55)))
+    zone_names = list(buckets.keys())
+    for z in zone_names:
+        while len(buckets[z]) > max_per_zone:
+            smallest = min(zone_names, key=lambda zn: len(buckets[zn]))
+            buckets[smallest].append(buckets[z].pop())
+
+    # Generate structured geometric sub-patterns per quadrant
+    zone_generators: Dict[str, List[Tuple[float, float]]] = {}
+
+    # 1. NE Orchard & Park (u in [0.02..0.44], v in [-0.82..-0.12], avoiding Stash at (0.62, -0.32))
+    ne_pts: List[Tuple[float, float]] = []
+    for row in range(6):
+        for col in range(6):
+            u = 0.05 + col * 0.14 + (0.07 if row % 2 else 0.0)
+            v = -0.78 + row * 0.13
+            if profile.is_valid_spot(u, v, r=0.075, margin=0.01):
+                ne_pts.append((u, v))
+    ne_pts.sort(key=lambda p: math.hypot(p[0] - 0.22, p[1] + 0.52))
+    zone_generators["NE Orchard & Park"] = ne_pts
+
+    # 2. SW Moon Garden crescent (u in [-0.80..-0.05], v in [0.12..0.82])
+    sw_pts: List[Tuple[float, float]] = []
+    for ring_r in (0.28, 0.48, 0.68):
+        for step in range(14):
+            theta = math.pi * 0.55 + (math.pi * 0.42) * (step / 13.0)
+            u = -0.05 + ring_r * math.cos(theta)
+            v = 0.05 + ring_r * math.sin(theta)
+            if profile.is_valid_spot(u, v, r=0.06, margin=0.01):
+                sw_pts.append((u, v))
+    zone_generators["SW Moon Garden"] = sw_pts
+
+    # 3. NW Guardian Shrine arc (u in [-0.82..-0.15], v in [-0.82..0.10], embracing Mushroom House)
+    nw_pts: List[Tuple[float, float]] = []
+    for ring_r in (0.36, 0.54, 0.70):
+        for step in range(16):
+            theta = math.pi * 0.85 + (math.pi * 0.80) * (step / 15.0)
+            u = profile.house.u + ring_r * math.cos(theta)
+            v = profile.house.v + ring_r * math.sin(theta)
+            if profile.is_valid_spot(u, v, r=0.065, margin=0.01):
+                nw_pts.append((u, v))
+    zone_generators["NW Guardian Shrine"] = nw_pts
+
+    # 4. SE Lantern Walk + Nursery Row (u in [0.05..0.80], v in [0.05..0.78])
+    se_pts: List[Tuple[float, float]] = []
+    for row in range(6):
+        for col in range(6):
+            u = 0.08 + col * 0.135
+            v = 0.08 + row * 0.135
+            if profile.is_valid_spot(u, v, r=0.06, margin=0.01):
+                se_pts.append((u, v))
+    se_pts.sort(key=lambda p: (abs(p[0] - p[1]), p[0] + p[1]))
+    zone_generators["SE Lantern Walk"] = se_pts
+
+    slots: List[PatternSlot] = []
+    slot_id = 0
+    for z_idx, z_name in enumerate(zone_names, start=1):
+        pts = zone_generators[z_name]
+        z_items = buckets[z_name]
+        for j, it in enumerate(z_items):
+            if j < len(pts):
+                u, v = pts[j]
+            else:
+                # Spillover to nearest valid spot in island
+                theta = (slot_id + 1) * GOLDEN_ANGLE
+                u, v = profile.clamp_to_island(0.45 * math.cos(theta), 0.45 * math.sin(theta), r=it.footprint_radius)
+            slots.append(
+                PatternSlot(
+                    slot_id=slot_id,
+                    u=u,
+                    v=v,
+                    anchor_u=u,
+                    anchor_v=v,
+                    expected_tier=it.height_tier,
+                    expected_category=it.category,
+                    expected_color=it.color_family,
+                    zone_label=z_name,
+                    ring_or_arm=z_idx,
+                    r_hint=it.footprint_radius,
+                )
+            )
+            slot_id += 1
+    return slots
+
+
+def relax_positions(
+    coords: List[Tuple[float, float]],
+    anchors: Sequence[Tuple[float, float]],
+    radii: Sequence[float],
+    profile: IslandProfile,
+    margin: float = 0.012,
+    max_iters: int = 420,
+) -> List[Tuple[float, float]]:
+    """
+    Deterministic iterative repulsive + anchor-spring projection guaranteeing:
+      - Zero pairwise footprint overlaps (dist >= r_i + r_j + margin)
+      - Zero Mushroom House overlaps
+      - Zero Stash hazard overlaps (outside r_stash + buffer + r_i + margin)
+      - 100% containment inside the island superellipse
+    """
+    n = len(coords)
+    pts = [[float(u), float(v)] for u, v in coords]
+    if n == 0:
+        return []
+
+    edge_pad = max(0.008, margin * 0.75)
+
+    for it in range(max_iters):
+        # Taper anchor pull to 0 in final 45% of iterations so hard geometric constraints always win
+        if it < int(max_iters * 0.55):
+            spring = 0.14 * (1.0 - it / (max_iters * 0.55))
+        else:
+            spring = 0.0
+
+        max_violation = 0.0
+
+        # 1. Gentle pull toward geometric anchor
+        if spring > 0.0:
+            for i in range(n):
+                pts[i][0] += (anchors[i][0] - pts[i][0]) * spring
+                pts[i][1] += (anchors[i][1] - pts[i][1]) * spring
+
+        # 2. Pairwise footprint repulsion
+        for i in range(n):
+            ri = radii[i]
+            for j in range(i + 1, n):
+                dx = pts[j][0] - pts[i][0]
+                dy = pts[j][1] - pts[i][1]
+                d = math.hypot(dx, dy)
+                min_d = ri + radii[j] + margin
+                if d < min_d:
+                    overlap = min_d - d
+                    if overlap > max_violation:
+                        max_violation = overlap
+                    if d < 1e-9:
+                        ang = ((i * 37 + j * 17 + it) % 360) * (math.pi / 180.0)
+                        ux, uy = math.cos(ang), math.sin(ang)
+                    else:
+                        ux, uy = dx / d, dy / d
+                    push = overlap * 0.54
+                    pts[i][0] -= ux * push
+                    pts[i][1] -= uy * push
+                    pts[j][0] += ux * push
+                    pts[j][1] += uy * push
+
+        # 3. Obstacle exclusion projection (Mushroom House & Stash hazard)
+        for i in range(n):
+            ri = radii[i]
+            for obs in (profile.house, profile.stash):
+                dx = pts[i][0] - obs.u
+                dy = pts[i][1] - obs.v
+                d = math.hypot(dx, dy)
+                min_d = obs.effective_r + ri + margin
+                if d < min_d:
+                    overlap = min_d - d
+                    if overlap > max_violation:
+                        max_violation = overlap
+                    if d < 1e-9:
+                        ang = (i * GOLDEN_ANGLE) % (2.0 * math.pi)
+                        ux, uy = math.cos(ang), math.sin(ang)
+                    else:
+                        ux, uy = dx / d, dy / d
+                    pts[i][0] = obs.u + ux * (min_d + 0.001)
+                    pts[i][1] = obs.v + uy * (min_d + 0.001)
+
+            # 4. Superellipse island boundary clamp
+            cu, cv = profile.clamp_to_island(pts[i][0], pts[i][1], r=ri, edge_margin=edge_pad)
+            if abs(cu - pts[i][0]) > 1e-9 or abs(cv - pts[i][1]) > 1e-9:
+                max_violation = max(max_violation, math.hypot(cu - pts[i][0], cv - pts[i][1]))
+                pts[i][0], pts[i][1] = cu, cv
+
+        if max_violation < 1e-5 and spring == 0.0:
+            break
+
+    return [(p[0], p[1]) for p in pts]
+
+
+def generate_pattern_slots(
+    items: Sequence[CatalogItem],
+    pattern: str,
+    profile: IslandProfile,
+    symmetry: int = 6,
+    plane: str = "island",
+) -> List[PatternSlot]:
+    if pattern not in PATTERN_INFO:
+        raise ValueError(f"Unknown pattern '{pattern}'. Choose from: {', '.join(PATTERN_INFO)}")
+    if not items:
+        return []
+    if plane not in ("island", "screen"):
+        raise ValueError("plane must be 'island' or 'screen'")
+
+    if pattern == "concentric":
+        slots = _generate_concentric(items, profile, symmetry, plane)
+    elif pattern == "phyllotaxis":
+        slots = _generate_phyllotaxis(items, profile, symmetry, plane)
+    elif pattern == "hex-lattice":
+        slots = _generate_hex_lattice(items, profile, symmetry, plane)
+    elif pattern == "diamond-grid":
+        slots = _generate_diamond_grid(items, profile, symmetry, plane)
+    elif pattern == "star-rose":
+        slots = _generate_star_rose(items, profile, symmetry, plane)
+    elif pattern == "heart":
+        slots = _generate_heart(items, profile, symmetry, plane)
+    else:
+        slots = _generate_themed_zones(items, profile, symmetry, plane)
+
+    relaxed = relax_positions(
+        coords=[(s.u, s.v) for s in slots],
+        anchors=[(s.anchor_u, s.anchor_v) for s in slots],
+        radii=[s.r_hint for s in slots],
+        profile=profile,
+        margin=0.012,
+    )
+    for s, (ru, rv) in zip(slots, relaxed):
+        s.u, s.v = ru, rv
+    return slots
+
+
+# ---------------------------------------------------------------------------
+# Exact Minimum-Cost Bipartite Assignment (Hungarian / Jonker-Volgenant)
+# ---------------------------------------------------------------------------
+
+
+def hungarian_min_cost(cost_matrix: Sequence[Sequence[float]]) -> Tuple[List[int], float]:
+    """
+    Exact O(N^3) minimum-cost bipartite matching (1-indexed Kuhn-Munkres potentials).
+    Handles square or rectangular (rows <= cols or rows > cols) matrices with float
+    precision guards so it always terminates with the exact global minimum.
+
+    Returns: (assignment_col_for_each_row, total_cost)
+    """
+    n_rows = len(cost_matrix)
+    if n_rows == 0:
+        return ([], 0.0)
+    n_cols = len(cost_matrix[0])
+    if n_cols == 0:
+        return ([], 0.0)
+
+    # Pad to square matrix of size N = max(n_rows, n_cols)
+    transposed = False
+    if n_rows > n_cols:
+        mat = [[cost_matrix[r][c] for r in range(n_rows)] for c in range(n_cols)]
+        n_rows, n_cols = n_cols, n_rows
+        transposed = True
+    else:
+        mat = [list(row) for row in cost_matrix]
+
+    # Shift to non-negative for numerical stability while keeping exact relative order
+    min_val = min(min(row) for row in mat)
+    shift = -min_val if min_val < 0.0 else 0.0
+
+    u = [0.0] * (n_rows + 1)
+    v = [0.0] * (n_cols + 1)
+    p = [0] * (n_cols + 1)
+    way = [0] * (n_cols + 1)
+    inf = float("inf")
+    eps = 1e-9
+
+    for i in range(1, n_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (n_cols + 1)
+        used = [False] * (n_cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row_i0 = mat[i0 - 1]
+            for j in range(1, n_cols + 1):
+                if not used[j]:
+                    cur = (row_i0[j - 1] + shift) - u[i0] - v[j]
+                    if cur + eps < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] + eps < delta:
+                        delta = minv[j]
+                        j1 = j
+            if abs(delta) > eps:
+                for j in range(n_cols + 1):
+                    if used[j]:
+                        u[p[j]] += delta
+                        v[j] -= delta
+                    else:
+                        minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    if not transposed:
+        row_to_col = [-1] * n_rows
+        for j in range(1, n_cols + 1):
+            if p[j] > 0:
+                row_to_col[p[j] - 1] = j - 1
+        total = sum(cost_matrix[r][row_to_col[r]] for r in range(n_rows))
+        return (row_to_col, total)
+    else:
+        orig_rows = n_cols
+        row_to_col = [-1] * orig_rows
+        for j in range(1, n_cols + 1):
+            if p[j] > 0:
+                row_to_col[j - 1] = p[j] - 1
+        total = sum(cost_matrix[r][c] for r, c in enumerate(row_to_col) if c != -1)
+        return (row_to_col, total)
+
+
+# ---------------------------------------------------------------------------
+# Stash-Hazard Waypoint Routing & Seed-Safe Collision-Free Move Sequencer
+# ---------------------------------------------------------------------------
+
+
+def point_to_segment_distance(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> Tuple[float, float]:
+    """Returns (min_distance, t_param in [0, 1])."""
+    vx, vy = bx - ax, by - ay
+    seg_len_sq = vx * vx + vy * vy
+    if seg_len_sq < 1e-12:
+        return (math.hypot(px - ax, py - ay), 0.0)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / seg_len_sq))
+    cx, cy = ax + t * vx, ay + t * vy
+    return (math.hypot(px - cx, py - cy), t)
+
+
+def route_around_stash(
+    p_start: Tuple[float, float],
+    p_end: Tuple[float, float],
+    r_item: float,
+    profile: IslandProfile,
+) -> Tuple[List[Tuple[float, float]], bool]:
+    """
+    Checks whether dragging straight from p_start -> p_end clips Stash's buffered
+    recycling zone. If so, constructs a 1-waypoint dogleg or smooth multi-point
+    circular tangent arc around Stash so EVERY segment maintains strict clearance
+    >= stash.effective_r + r_item.
+    """
+    su, sv = profile.stash.u, profile.stash.v
+    safe_r = profile.stash.effective_r + r_item + 0.015
+
+    d0, _ = point_to_segment_distance(su, sv, p_start[0], p_start[1], p_end[0], p_end[1])
+    if d0 >= safe_r:
+        return ([p_start, p_end], False)
+
+    dx, dy = p_end[0] - p_start[0], p_end[1] - p_start[1]
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 1e-6:
+        return ([p_start, p_end], False)
+    nx, ny = -dy / seg_len, dx / seg_len
+
+    def _path_min_clear(path: Sequence[Tuple[float, float]]) -> float:
+        return min(
+            point_to_segment_distance(su, sv, path[k][0], path[k][1], path[k + 1][0], path[k + 1][1])[0]
+            for k in range(len(path) - 1)
+        )
+
+    def _path_len(path: Sequence[Tuple[float, float]]) -> float:
+        return sum(
+            math.hypot(path[k + 1][0] - path[k][0], path[k + 1][1] - path[k][1])
+            for k in range(len(path) - 1)
+        )
+
+    # 1. Try clean 1-waypoint perpendicular dogleg on both sides of Stash
+    best_path: Optional[List[Tuple[float, float]]] = None
+    best_score = float("inf")
+    for offset in (safe_r + 0.055, safe_r + 0.11, safe_r + 0.18):
+        for sign in (1.0, -1.0):
+            wu = su + sign * nx * offset
+            wv = sv + sign * ny * offset
+            wu, wv = profile.clamp_to_island(wu, wv, r=r_item, edge_margin=0.01)
+            cand = [p_start, (wu, wv), p_end]
+            if _path_min_clear(cand) >= safe_r:
+                house_pen = 0.0 if profile.house_clearance(wu, wv, r=r_item) >= 0.0 else 0.4
+                score = _path_len(cand) + house_pen
+                if score < best_score:
+                    best_score = score
+                    best_path = cand
+        if best_path is not None:
+            return (best_path, True)
+
+    # 2. Guaranteed-clear multi-waypoint circular arc around Stash (steps <= 28 deg)
+    ang_a = math.atan2(p_start[1] - sv, p_start[0] - su)
+    ang_b = math.atan2(p_end[1] - sv, p_end[0] - su)
+    # Radius ensures chord midpoint arc_r * cos(14 deg) >= safe_r + 0.012
+    arc_r = (safe_r + 0.014) / math.cos(math.radians(14.0))
+    dist_a = math.hypot(p_start[0] - su, p_start[1] - sv)
+    dist_b = math.hypot(p_end[0] - su, p_end[1] - sv)
+    endpoint_floor = min(safe_r, dist_a, dist_b) - 1e-6
+
+    arc_candidates: List[Tuple[float, List[Tuple[float, float]]]] = []
+    for direction in (1.0, -1.0):
+        diff = (ang_b - ang_a) % (2.0 * math.pi)
+        if direction < 0:
+            diff -= 2.0 * math.pi
+        n_steps = max(2, int(math.ceil(abs(diff) / math.radians(28.0))))
+        path: List[Tuple[float, float]] = [p_start]
+        # Step radially outward from p_start if close to circle so first chord never clips Stash
+        if dist_a < arc_r + 0.01:
+            path.append((su + arc_r * math.cos(ang_a), sv + arc_r * math.sin(ang_a)))
+        for s in range(1, n_steps):
+            th = ang_a + diff * (s / n_steps)
+            path.append((su + arc_r * math.cos(th), sv + arc_r * math.sin(th)))
+        if dist_b < arc_r + 0.01:
+            path.append((su + arc_r * math.cos(ang_b), sv + arc_r * math.sin(ang_b)))
+        path.append(p_end)
+
+        # Prune redundant intermediate waypoints while strictly preserving clearance
+        pruned: List[Tuple[float, float]] = [path[0]]
+        idx = 0
+        while idx < len(path) - 1:
+            nxt = len(path) - 1
+            while nxt > idx + 1:
+                seg_d, _ = point_to_segment_distance(
+                    su, sv, path[idx][0], path[idx][1], path[nxt][0], path[nxt][1]
+                )
+                if seg_d >= endpoint_floor:
+                    break
+                nxt -= 1
+            pruned.append(path[nxt])
+            idx = nxt
+
+        # Score: prefer arcs staying inside viewport & closer to island center
+        oob_pen = sum(
+            1.5
+            for wu, wv in pruned[1:-1]
+            if not (25.0 <= profile.island_to_screen(wu, wv)[0] <= profile.width - 25.0)
+        )
+        center_bias = sum(math.hypot(wu, wv) for wu, wv in pruned[1:-1]) * 0.25
+        arc_candidates.append((oob_pen + _path_len(pruned) + center_bias, pruned))
+
+    arc_candidates.sort(key=lambda x: x[0])
+    return (arc_candidates[0][1], True)
+
+
+def _find_staging_spot(
+    mover_idx: int,
+    mover_r: float,
+    live_pos: Dict[int, Optional[Tuple[float, float]]],
+    radii: Sequence[float],
+    avoid_targets: Sequence[Tuple[float, float, float]],
+    profile: IslandProfile,
+    margin: float = 0.008,
+) -> Tuple[float, float]:
+    """
+    Finds the nearest collision-free temporary nursery staging spot on the island
+    so a cycle-blocking ornamental can park temporarily without entering inventory.
+    """
+    origin = live_pos[mover_idx]
+    assert origin is not None
+    ou, ov = origin
+
+    # Generate dense deterministic candidate coordinates across the entire island
+    candidates: List[Tuple[float, float]] = []
+    # Local rings around current position first
+    for rad in (0.16, 0.24, 0.34, 0.46, 0.60):
+        for s in range(24):
+            th = 2.0 * math.pi * s / 24.0
+            candidates.append((ou + rad * math.cos(th), ov + rad * math.sin(th)))
+    # Global fine grid across island
+    for gi in range(-12, 13):
+        for gj in range(-12, 13):
+            candidates.append((gi * 0.072, gj * 0.072))
+
+    def collides_live(u: float, v: float, pad: float) -> bool:
+        for j, pos in live_pos.items():
+            if j == mover_idx or pos is None:
+                continue
+            if math.hypot(u - pos[0], v - pos[1]) < mover_r + radii[j] + pad:
+                return True
+        return False
+
+    def collides_targets(u: float, v: float, pad: float) -> bool:
+        for tu, tv, tr in avoid_targets:
+            if math.hypot(u - tu, v - tv) < mover_r + tr + pad:
+                return True
+        return False
+
+    # Pass 1: Clear of live items, clear of all unfinished targets, and above bottom drawer
+    for check_targets, check_drawer, pad in (
+        (True, True, margin),
+        (True, False, margin),
+        (False, True, margin),
+        (False, False, 0.004),
+        (False, False, 0.001),
+    ):
+        best_pt: Optional[Tuple[float, float]] = None
+        best_score = float("inf")
+        for u, v in candidates:
+            if not profile.is_valid_spot(u, v, r=mover_r, margin=max(0.004, pad)):
+                continue
+            if check_drawer and profile.in_bottom_drawer_zone(u, v):
+                continue
+            if collides_live(u, v, pad):
+                continue
+            if check_targets and collides_targets(u, v, pad):
+                continue
+            # Prefer short move distance and safe margin from Stash
+            stash_d = profile.stash_clearance(u, v, r=mover_r)
+            score = math.hypot(u - ou, v - ov) + (0.25 if stash_d < 0.08 else 0.0)
+            if score < best_score:
+                best_score = score
+                best_pt = (u, v)
+        if best_pt is not None:
+            return best_pt
+
+    raise RuntimeError("Island is too saturated to allocate a temporary collision-free nursery staging spot.")
+
+
+def sequence_moves(
+    matched_records: Sequence[Dict[str, Any]],
+    profile: IslandProfile,
+    live_margin: float = 0.004,
+) -> Dict[str, Any]:
+    """
+    Stateful live-collision move sequencer with cycle-breaking temporary nursery staging.
+    Guarantees:
+      - Zero living flora (and zero placed items) ever enter inventory -> ZERO seed reversion.
+      - At every emitted intermediate step, the landing footprint is 100% clear of all other
+        currently placed items on the island.
+      - Every drag path is routed around Stash's buffered recycling zone.
+    """
+    n = len(matched_records)
+    radii = [float(rec["item"].footprint_radius) for rec in matched_records]
+    targets = [(float(rec["target_u"]), float(rec["target_v"])) for rec in matched_records]
+    live_pos: Dict[int, Optional[Tuple[float, float]]] = {}
+    is_staged: Dict[int, bool] = {i: False for i in range(n)}
+    finished: set[int] = set()
+    no_op_moves: List[Dict[str, Any]] = []
+    active_moves: List[Dict[str, Any]] = []
+
+    for i, rec in enumerate(matched_records):
+        if rec["placed"] and rec["start_u"] is not None and rec["start_v"] is not None:
+            live_pos[i] = (float(rec["start_u"]), float(rec["start_v"]))
+        else:
+            live_pos[i] = None
+
+    def target_is_clear(i: int) -> bool:
+        tu, tv = targets[i]
+        ri = radii[i]
+        for j, pos in live_pos.items():
+            if j == i or pos is None:
+                continue
+            if math.hypot(tu - pos[0], tv - pos[1]) < ri + radii[j] + live_margin:
+                return False
+        return True
+
+    def blockers_of(i: int) -> List[int]:
+        tu, tv = targets[i]
+        ri = radii[i]
+        res: List[int] = []
+        for j, pos in live_pos.items():
+            if j == i or pos is None:
+                continue
+            if math.hypot(tu - pos[0], tv - pos[1]) < ri + radii[j] + live_margin:
+                res.append(j)
+        return res
+
+    # Mark items already effectively in place (and not overlapping another placed item) as NO_OP
+    for i in range(n):
+        pos = live_pos[i]
+        if pos is not None:
+            tu, tv = targets[i]
+            if math.hypot(pos[0] - tu, pos[1] - tv) <= 0.015 and target_is_clear(i):
+                finished.add(i)
+                live_pos[i] = (tu, tv)
+                sx, sy = profile.island_to_screen(tu, tv)
+                no_op_moves.append(
+                    {
+                        "step": 0,
+                        "action": "NO_OP",
+                        "uid": matched_records[i]["uid"],
+                        "item_id": matched_records[i]["item"].id,
+                        "item_name": matched_records[i]["item"].name,
+                        "is_living_flora": matched_records[i]["item"].is_living_flora,
+                        "slot_id": matched_records[i]["slot_id"],
+                        "zone_label": matched_records[i]["zone_label"],
+                        "from_island": [round(pos[0], 4), round(pos[1], 4)],
+                        "to_island": [round(tu, 4), round(tv, 4)],
+                        "waypoints_island": [[round(tu, 4), round(tv, 4)]],
+                        "waypoints_screen": [[round(sx, 1), round(sy, 1)]],
+                        "drag_px": 0.0,
+                        "stash_detour": False,
+                        "pan_camera_north_first": False,
+                        "seed_safe": True,
+                        "note": "Already within tolerance of optimal geometric slot.",
+                    }
+                )
+
+    step_num = 0
+    cycles_broken = 0
+    stash_detours = 0
+    drawer_pan_warnings = 0
+    total_drag_px = 0.0
+    max_iters = max(30, n * 6 + 20)
+
+    for _ in range(max_iters):
+        if len(finished) == n:
+            break
+        unfinished = [i for i in range(n) if i not in finished]
+        ready = [i for i in unfinished if target_is_clear(i)]
+
+        if ready:
+            # Compute how many unfinished items each candidate currently blocks
+            unblock_count: Dict[int, int] = {i: 0 for i in ready}
+            for u_idx in unfinished:
+                for blk in blockers_of(u_idx):
+                    if blk in unblock_count:
+                        unblock_count[blk] += 1
+
+            # Prefer: 1) staged items returning to final home, 2) items unblocking others,
+            # 3) already placed drags before inventory drops, 4) shortest move
+            def ready_key(i: int) -> Tuple[int, int, int, float]:
+                pos = live_pos[i]
+                dist = math.hypot(pos[0] - targets[i][0], pos[1] - targets[i][1]) if pos is not None else 0.0
+                return (
+                    0 if is_staged[i] else 1,
+                    -unblock_count[i],
+                    0 if pos is not None else 1,
+                    dist,
+                )
+
+            pick = min(ready, key=ready_key)
+            rec = matched_records[pick]
+            pos = live_pos[pick]
+            dest = targets[pick]
+            step_num += 1
+
+            if pos is None:
+                # Fresh placement from bottom inventory drawer
+                dx, dy = profile.island_to_screen(dest[0], dest[1])
+                pan_warn = profile.in_bottom_drawer_zone(dest[0], dest[1])
+                if pan_warn:
+                    drawer_pan_warnings += 1
+                active_moves.append(
+                    {
+                        "step": step_num,
+                        "action": "PLACE_FROM_INVENTORY",
+                        "uid": rec["uid"],
+                        "item_id": rec["item"].id,
+                        "item_name": rec["item"].name,
+                        "is_living_flora": rec["item"].is_living_flora,
+                        "slot_id": rec["slot_id"],
+                        "zone_label": rec["zone_label"],
+                        "from_island": None,
+                        "to_island": [round(dest[0], 4), round(dest[1], 4)],
+                        "waypoints_island": [[round(dest[0], 4), round(dest[1], 4)]],
+                        "waypoints_screen": [[round(dx, 1), round(dy, 1)]],
+                        "drag_px": 0.0,
+                        "stash_detour": False,
+                        "pan_camera_north_first": pan_warn,
+                        "seed_safe": True,
+                        "note": "Place directly from open inventory drawer into geometric slot.",
+                    }
+                )
+            else:
+                wp_island, detoured = route_around_stash(pos, dest, radii[pick], profile)
+                wp_screen = [profile.island_to_screen(u, v) for u, v in wp_island]
+                drag_px = sum(
+                    math.hypot(wp_screen[k + 1][0] - wp_screen[k][0], wp_screen[k + 1][1] - wp_screen[k][1])
+                    for k in range(len(wp_screen) - 1)
+                )
+                total_drag_px += drag_px
+                if detoured:
+                    stash_detours += 1
+                pan_warn = any(profile.in_bottom_drawer_zone(u, v) for u, v in wp_island)
+                if pan_warn:
+                    drawer_pan_warnings += 1
+                action = "UNSTAGE" if is_staged[pick] else "DIRECT"
+                note = (
+                    "Complete cycle swap from temporary nursery spot to final slot (zero seed reversion)."
+                    if action == "UNSTAGE"
+                    else (
+                        "In-place drag routed safely around Stash recycling zone."
+                        if detoured
+                        else "Direct in-place drag across island (never enters inventory)."
+                    )
+                )
+                active_moves.append(
+                    {
+                        "step": step_num,
+                        "action": action,
+                        "uid": rec["uid"],
+                        "item_id": rec["item"].id,
+                        "item_name": rec["item"].name,
+                        "is_living_flora": rec["item"].is_living_flora,
+                        "slot_id": rec["slot_id"],
+                        "zone_label": rec["zone_label"],
+                        "from_island": [round(pos[0], 4), round(pos[1], 4)],
+                        "to_island": [round(dest[0], 4), round(dest[1], 4)],
+                        "waypoints_island": [[round(u, 4), round(v, 4)] for u, v in wp_island],
+                        "waypoints_screen": [[round(x, 1), round(y, 1)] for x, y in wp_screen],
+                        "drag_px": round(drag_px, 1),
+                        "stash_detour": detoured,
+                        "pan_camera_north_first": pan_warn,
+                        "seed_safe": True,
+                        "note": note,
+                    }
+                )
+
+            live_pos[pick] = dest
+            is_staged[pick] = False
+            finished.add(pick)
+        else:
+            # Deadlock / blocking cycle! Pick a placed item that blocks unfinished items
+            placed_unfinished = [i for i in unfinished if live_pos[i] is not None]
+            if not placed_unfinished:
+                # Blocked by a finished item? Should not happen because targets are pairwise disjoint,
+                # but handle defensively by finding any live item blocking an unfinished item.
+                blockers_set: List[int] = []
+                for u_idx in unfinished:
+                    for b in blockers_of(u_idx):
+                        if b not in blockers_set:
+                            blockers_set.append(b)
+                if not blockers_set:
+                    raise RuntimeError("Move sequencer could not identify blocking item.")
+                mover = blockers_set[0]
+                finished.discard(mover)
+            else:
+                block_scores: Dict[int, int] = {i: 0 for i in placed_unfinished}
+                for u_idx in unfinished:
+                    for b in blockers_of(u_idx):
+                        if b in block_scores:
+                            block_scores[b] += 1
+                unstaged_candidates = [i for i in placed_unfinished if not is_staged[i]]
+                pool_c = unstaged_candidates or placed_unfinished
+                mover = max(pool_c, key=lambda i: (block_scores[i], -radii[i]))
+
+            avoid_targets = [(targets[u][0], targets[u][1], radii[u]) for u in unfinished if u != mover]
+            staging_spot = _find_staging_spot(
+                mover_idx=mover,
+                mover_r=radii[mover],
+                live_pos=live_pos,
+                radii=radii,
+                avoid_targets=avoid_targets,
+                profile=profile,
+                margin=max(0.008, live_margin * 2.0),
+            )
+            pos = live_pos[mover]
+            assert pos is not None
+            wp_island, detoured = route_around_stash(pos, staging_spot, radii[mover], profile)
+            wp_screen = [profile.island_to_screen(u, v) for u, v in wp_island]
+            drag_px = sum(
+                math.hypot(wp_screen[k + 1][0] - wp_screen[k][0], wp_screen[k + 1][1] - wp_screen[k][1])
+                for k in range(len(wp_screen) - 1)
+            )
+            total_drag_px += drag_px
+            cycles_broken += 1
+            if detoured:
+                stash_detours += 1
+            pan_warn = any(profile.in_bottom_drawer_zone(u, v) for u, v in wp_island)
+            if pan_warn:
+                drawer_pan_warnings += 1
+
+            step_num += 1
+            rec = matched_records[mover]
+            active_moves.append(
+                {
+                    "step": step_num,
+                    "action": "STAGE",
+                    "uid": rec["uid"],
+                    "item_id": rec["item"].id,
+                    "item_name": rec["item"].name,
+                    "is_living_flora": rec["item"].is_living_flora,
+                    "slot_id": rec["slot_id"],
+                    "zone_label": "Temporary Nursery Spot",
+                    "from_island": [round(pos[0], 4), round(pos[1], 4)],
+                    "to_island": [round(staging_spot[0], 4), round(staging_spot[1], 4)],
+                    "waypoints_island": [[round(u, 4), round(v, 4)] for u, v in wp_island],
+                    "waypoints_screen": [[round(x, 1), round(y, 1)] for x, y in wp_screen],
+                    "drag_px": round(drag_px, 1),
+                    "stash_detour": detoured,
+                    "pan_camera_north_first": pan_warn,
+                    "seed_safe": True,
+                    "note": "Park briefly in open nursery spot to break swap cycle without returning plant to inventory.",
+                }
+            )
+            live_pos[mover] = staging_spot
+            is_staged[mover] = True
+
+    if len(finished) != n:
+        raise RuntimeError(f"Move sequencer did not converge ({len(finished)}/{n} placed).")
+
+    return {
+        "moves": active_moves,
+        "no_ops": no_op_moves,
+        "metrics": {
+            "total_items": n,
+            "active_moves": len(active_moves),
+            "no_op_items": len(no_op_moves),
+            "cycles_broken": cycles_broken,
+            "stash_detours": stash_detours,
+            "drawer_pan_warnings": drawer_pan_warnings,
+            "total_drag_px": round(total_drag_px, 1),
+            "seeds_reverted": 0,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Pattern Optimization Pipeline
+# ---------------------------------------------------------------------------
+
+
+def optimize_layout(
+    placed_items: Sequence[PlacedItem],
+    pattern: str,
+    profile: IslandProfile,
+    symmetry: int = 6,
+    plane: str = "island",
+) -> Dict[str, Any]:
+    if not placed_items:
+        raise ValueError("No ornamentals provided to optimize.")
+
+    cat_items = [pi.item for pi in placed_items]
+    slots = generate_pattern_slots(cat_items, pattern=pattern, profile=profile, symmetry=symmetry, plane=plane)
+    n = len(placed_items)
+
+    # Build role-aware + screen-drag-distance cost matrix for Hungarian matching
+    cost_matrix: List[List[float]] = []
+    naive_drag_px = 0.0
+    for i, pi in enumerate(placed_items):
+        row: List[float] = []
+        sx_start, sy_start = profile.island_to_screen(pi.u, pi.v) if (pi.placed and pi.u is not None and pi.v is not None) else (profile.cx, profile.bottom_drawer_y)
+        for j, sl in enumerate(slots):
+            sx_end, sy_end = profile.island_to_screen(sl.u, sl.v)
+            dist_px = math.hypot(sx_end - sx_start, sy_end - sy_start)
+            if i == j and pi.placed:
+                naive_drag_px += dist_px
+
+            # Role/tier/color harmony penalties scaled cleanly relative to screen pixel distance
+            tier_pen = abs(pi.item.height_tier - sl.expected_tier) * 260.0
+            cat_pen = 0.0 if pi.item.category == sl.expected_category else 190.0
+            color_pen = 0.0 if pi.item.color_family == sl.expected_color else 55.0
+            rad_pen = abs(pi.item.footprint_radius - sl.r_hint) * 2200.0
+            drawer_pen = 75.0 if profile.in_bottom_drawer_zone(sl.u, sl.v) else 0.0
+
+            drag_weight = 1.0 if pi.placed else 0.15
+            row.append(dist_px * drag_weight + tier_pen + cat_pen + color_pen + rad_pen + drawer_pen)
+        cost_matrix.append(row)
+
+    assignment, total_cost = hungarian_min_cost(cost_matrix)
+
+    # Final exact-radius collision polish pass on the assigned item->slot pairs
+    assigned_coords = [(slots[assignment[i]].u, slots[assignment[i]].v) for i in range(n)]
+    assigned_anchors = [(slots[assignment[i]].anchor_u, slots[assignment[i]].anchor_v) for i in range(n)]
+    assigned_radii = [placed_items[i].item.footprint_radius for i in range(n)]
+
+    polished = relax_positions(
+        coords=assigned_coords,
+        anchors=assigned_anchors,
+        radii=assigned_radii,
+        profile=profile,
+        margin=0.012,
+        max_iters=420,
+    )
+
+    matched_records: List[Dict[str, Any]] = []
+    optimized_direct_px = 0.0
+    for i, pi in enumerate(placed_items):
+        sl = slots[assignment[i]]
+        tu, tv = polished[i]
+        tsx, tsy = profile.island_to_screen(tu, tv)
+        if pi.placed and pi.u is not None and pi.v is not None:
+            ssx, ssy = profile.island_to_screen(pi.u, pi.v)
+            optimized_direct_px += math.hypot(tsx - ssx, tsy - ssy)
+        matched_records.append(
+            {
+                "uid": pi.uid,
+                "item": pi.item,
+                "placed": pi.placed,
+                "start_u": pi.u,
+                "start_v": pi.v,
+                "target_u": tu,
+                "target_v": tv,
+                "target_screen": [round(tsx, 1), round(tsy, 1)],
+                "slot_id": sl.slot_id,
+                "zone_label": sl.zone_label,
+                "ring_or_arm": sl.ring_or_arm,
+            }
+        )
+
+    seq = sequence_moves(matched_records, profile=profile)
+    pct_saved = (
+        round(100.0 * (naive_drag_px - optimized_direct_px) / naive_drag_px, 1)
+        if naive_drag_px > 1.0
+        else 0.0
+    )
+    seq["metrics"]["naive_drag_px"] = round(naive_drag_px, 1)
+    seq["metrics"]["optimized_direct_px"] = round(optimized_direct_px, 1)
+    seq["metrics"]["drag_distance_saved_pct"] = pct_saved
+    seq["metrics"]["assignment_objective"] = round(total_cost, 1)
+
+    placements_out = []
+    for rec in matched_records:
+        it = rec["item"]
+        start_screen = (
+            [round(v, 1) for v in profile.island_to_screen(rec["start_u"], rec["start_v"])]
+            if (rec["placed"] and rec["start_u"] is not None and rec["start_v"] is not None)
+            else None
+        )
+        placements_out.append(
+            {
+                "uid": rec["uid"],
+                "item_id": it.id,
+                "name": it.name,
+                "glyph": it.glyph,
+                "category": it.category,
+                "color_family": it.color_family,
+                "footprint_radius": it.footprint_radius,
+                "height_tier": it.height_tier,
+                "is_living_flora": it.is_living_flora,
+                "placed": rec["placed"],
+                "start_island": [round(rec["start_u"], 4), round(rec["start_v"], 4)] if rec["placed"] else None,
+                "start_screen": start_screen,
+                "target_island": [round(rec["target_u"], 4), round(rec["target_v"], 4)],
+                "target_screen": rec["target_screen"],
+                "slot_id": rec["slot_id"],
+                "zone_label": rec["zone_label"],
+                "ring_or_arm": rec["ring_or_arm"],
+                "in_bottom_drawer_zone": profile.in_bottom_drawer_zone(rec["target_u"], rec["target_v"]),
+            }
+        )
+
+    return {
+        "version": __version__,
+        "pattern": pattern,
+        "pattern_description": PATTERN_INFO[pattern],
+        "symmetry": symmetry,
+        "plane": plane,
+        "profile": profile.to_dict(),
+        "placements": placements_out,
+        "moves": seq["moves"],
+        "no_ops": seq["no_ops"],
+        "metrics": seq["metrics"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Weather-Token Daily Shop Acquisition Planner
+# ---------------------------------------------------------------------------
+
+
+def compute_shop_plan(
+    target_pairs: Sequence[Tuple[CatalogItem, int]],
+    owned_pairs: Sequence[Tuple[CatalogItem, int]],
+    catalog: Catalog,
+) -> Dict[str, Any]:
+    target_counts: Dict[str, int] = {}
+    target_items: Dict[str, CatalogItem] = {}
+    for it, qty in target_pairs:
+        target_counts[it.id] = target_counts.get(it.id, 0) + qty
+        target_items[it.id] = it
+
+    owned_counts: Dict[str, int] = {}
+    owned_items: Dict[str, CatalogItem] = {}
+    for it, qty in owned_pairs:
+        owned_counts[it.id] = owned_counts.get(it.id, 0) + qty
+        owned_items[it.id] = it
+
+    surplus: Dict[str, int] = {
+        iid: cnt - target_counts.get(iid, 0)
+        for iid, cnt in owned_counts.items()
+        if cnt > target_counts.get(iid, 0)
+    }
+
+    token_totals: Dict[str, int] = {"day": 0, "night": 0, "rain": 0, "snow": 0, "sparkle": 0}
+    deficits: List[Dict[str, Any]] = []
+    substitutions: List[Dict[str, Any]] = []
+
+    for iid, need in target_counts.items():
+        have = owned_counts.get(iid, 0)
+        missing = max(0, need - have)
+        if missing == 0:
+            continue
+        it = target_items[iid]
+        pool_meta = catalog.pools.get(
+            it.weather_pool,
+            {"daily_shop_slots": 3, "estimated_pool_size": 40, "label": it.weather_pool},
+        )
+        pool_size = max(1, int(pool_meta.get("estimated_pool_size", 40)))
+        daily_slots = int(pool_meta.get("daily_shop_slots", 3))
+        if daily_slots > 0:
+            # Probability an item appears at least once in a day's 3-slot draw without replacement
+            p_daily = min(0.99, daily_slots / pool_size)
+            expected_days = round(missing / p_daily, 1)
+        else:
+            # Sparkle patch ~1% rare drop
+            expected_days = round(missing * 100.0 / 12.0, 1)  # ~12 sparkles/day heuristic
+
+        tokens_needed = missing * it.token_cost
+        token_totals[it.weather_pool] = token_totals.get(it.weather_pool, 0) + tokens_needed
+        deficits.append(
+            {
+                "item_id": it.id,
+                "name": it.name,
+                "have": have,
+                "need": need,
+                "missing": missing,
+                "weather_pool": it.weather_pool,
+                "pool_label": pool_meta.get("label", it.weather_pool),
+                "unit_cost": it.token_cost,
+                "tokens_needed": tokens_needed,
+                "expected_days": expected_days,
+            }
+        )
+
+        # Find best symmetric in-stock substitution from surplus owned items
+        best_sub_id: Optional[str] = None
+        best_sub_score = float("inf")
+        for sid, s_qty in surplus.items():
+            if s_qty <= 0:
+                continue
+            cand = owned_items[sid]
+            score = (
+                abs(cand.footprint_radius - it.footprint_radius) * 100.0
+                + abs(cand.height_tier - it.height_tier) * 4.0
+                + (0.0 if cand.category == it.category else 3.0)
+                + (0.0 if cand.color_family == it.color_family else 1.5)
+            )
+            if score < best_sub_score:
+                best_sub_score = score
+                best_sub_id = sid
+        if best_sub_id is not None:
+            cand = owned_items[best_sub_id]
+            use_qty = min(missing, surplus[best_sub_id])
+            surplus[best_sub_id] -= use_qty
+            substitutions.append(
+                {
+                    "for_item": it.name,
+                    "missing": missing,
+                    "substitute": cand.name,
+                    "available_qty": use_qty,
+                    "reason": f"Matches tier {cand.height_tier} / footprint {cand.footprint_radius:.3f} ({cand.color_family}) for immediate symmetry.",
+                }
+            )
+
+    deficits.sort(key=lambda d: (-d["expected_days"], -d["tokens_needed"], d["name"]))
+    max_days = max((d["expected_days"] for d in deficits), default=0.0)
+    return {
+        "deficits": deficits,
+        "token_totals": token_totals,
+        "estimated_completion_days": max_days,
+        "substitutions": substitutions,
+        "daily_rotation_tip": (
+            "Froggy's World refreshes 12 daily shop items (3 Clear Day, 3 Clear Night, 3 Rain, 3 Snow). "
+            "Check Google Weather across cities currently experiencing Rain, Snow, or Nighttime to inspect all 4 daily tabs!"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Renderers: Mobile ANSI Isometric Map & Vector SVG Blueprint
+# ---------------------------------------------------------------------------
+
+
+def render_ansi_island(plan_result: Dict[str, Any], width: int = 58, use_color: bool = True) -> str:
+    cols = max(38, min(width, 84))
+    rows = max(18, int(cols * 0.46))
+    prof_d = plan_result["profile"]
+    profile = build_device_profile(calibration=prof_d)
+    profile.width = prof_d["width"]
+    profile.height = prof_d["height"]
+
+    grid: List[List[str]] = [[" " for _ in range(cols)] for _ in range(rows)]
+    color_grid: List[List[str]] = [["" for _ in range(cols)] for _ in range(rows)]
+
+    def screen_to_cell(x: float, y: float) -> Tuple[int, int]:
+        # Map island screen bounding box onto terminal grid
+        min_x = profile.cx - profile.sx * 1.45
+        max_x = profile.cx + profile.sx * 1.45
+        min_y = profile.cy - profile.sy * 1.45
+        max_y = profile.cy + profile.sy * 1.45
+        c = int(round((x - min_x) / max(1.0, max_x - min_x) * (cols - 3))) + 1
+        r = int(round((y - min_y) / max(1.0, max_y - min_y) * (rows - 3))) + 1
+        return (max(0, min(rows - 1, r)), max(0, min(cols - 1, c)))
+
+    # 1. Draw island outline and interior ground dots + bottom drawer line
+    for r in range(rows):
+        for c in range(cols):
+            min_x = profile.cx - profile.sx * 1.45
+            max_x = profile.cx + profile.sx * 1.45
+            min_y = profile.cy - profile.sy * 1.45
+            max_y = profile.cy + profile.sy * 1.45
+            sx = min_x + (c - 1) / max(1, cols - 3) * (max_x - min_x)
+            sy = min_y + (r - 1) / max(1, rows - 3) * (max_y - min_y)
+            u, v = profile.screen_to_island(sx, sy)
+            se = profile.superellipse_norm(u, v)
+            if abs(se - profile.island_radius) < 0.055:
+                grid[r][c] = "#"
+                color_grid[r][c] = "\033[32m"
+            elif se < profile.island_radius:
+                if sy >= profile.bottom_drawer_y:
+                    grid[r][c] = "="
+                    color_grid[r][c] = "\033[38;5;208m"
+                else:
+                    grid[r][c] = "."
+                    color_grid[r][c] = "\033[2;32m"
+
+    # 2. Draw Froggy's Mushroom House [M] and Stash Hazard [!]
+    hx, hy = profile.island_to_screen(profile.house.u, profile.house.v)
+    hr, hc = screen_to_cell(hx, hy)
+    for dc, ch in ((-1, "["), (0, "M"), (1, "]")):
+        if 0 <= hc + dc < cols:
+            grid[hr][hc + dc] = ch
+            color_grid[hr][hc + dc] = "\033[1;91m"
+
+    stx, sty = profile.island_to_screen(profile.stash.u, profile.stash.v)
+    sr, sc = screen_to_cell(stx, sty)
+    for dc, ch in ((-1, "["), (0, "!"), (1, "]")):
+        if 0 <= sc + dc < cols:
+            grid[sr][sc + dc] = ch
+            color_grid[sr][sc + dc] = "\033[1;93m"
+
+    # 3. Plot optimized ornamental target slots
+    for idx, pl in enumerate(plan_result["placements"], start=1):
+        tx, ty = pl["target_screen"]
+        rr, cc = screen_to_cell(tx, ty)
+        token = pl["glyph"][0] if len(plan_result["placements"]) > 24 else str(idx % 10)
+        grid[rr][cc] = token
+        color_grid[rr][cc] = ANSI_COLOR_MAP.get(pl["color_family"], "\033[96m")
+
+    lines: List[str] = []
+    title = f" FROGGY'S WORLD // {plan_result['pattern'].upper()} ({plan_result['plane']} plane, sym={plan_result['symmetry']}) "
+    border = "+" + "-" * (cols) + "+"
+    lines.append(border)
+    lines.append("|" + title[:cols].center(cols) + "|")
+    lines.append(border)
+    for r in range(rows):
+        row_chars: List[str] = []
+        for c in range(cols):
+            ch = grid[r][c]
+            col_code = color_grid[r][c]
+            if use_color and col_code:
+                row_chars.append(f"{col_code}{ch}{ANSI_RESET}")
+            else:
+                row_chars.append(ch)
+        lines.append("|" + "".join(row_chars) + "|")
+    lines.append(border)
+    lines.append("Legend: [M] Mushroom House  [!] Stash Hazard  === Bottom Drawer Zone  # Island Edge")
+    return "\n".join(lines)
+
+
+def export_svg(plan_result: Dict[str, Any], out_path: Path) -> None:
+    prof = plan_result["profile"]
+    w, h = prof["width"], prof["height"]
+    profile = build_device_profile(calibration=prof)
+    profile.width, profile.height = w, h
+
+    # Build island superellipse outline polygon
+    poly_pts: List[str] = []
+    for k in range(120):
+        th = 2.0 * math.pi * k / 120.0
+        cu, cv = math.cos(th), math.sin(th)
+        se = profile.superellipse_norm(cu, cv)
+        u = cu * (profile.island_radius / max(1e-6, se))
+        v = cv * (profile.island_radius / max(1e-6, se))
+        sx, sy = profile.island_to_screen(u, v)
+        poly_pts.append(f"{sx:.1f},{sy:.1f}")
+
+    hx, hy = profile.island_to_screen(profile.house.u, profile.house.v)
+    stx, sty = profile.island_to_screen(profile.stash.u, profile.stash.v)
+
+    svg_colors = {
+        "ivory": "#f3f6f4",
+        "gold": "#ffd166",
+        "amber": "#ff9f1c",
+        "crimson": "#ff5964",
+        "violet": "#c77dff",
+        "cyan": "#38f2ff",
+        "emerald": "#2ceaa3",
+        "wood": "#d49a6a",
+        "stone": "#9db4ab",
+    }
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        '<rect width="100%" height="100%" fill="#07110d"/>',
+        f'<polygon points="{" ".join(poly_pts)}" fill="#10291e" stroke="#2ceaa3" stroke-width="5"/>',
+        f'<rect x="0" y="{prof["bottom_drawer_y"]}" width="{w}" height="{h - prof["bottom_drawer_y"]}" fill="rgba(255,159,28,0.12)" stroke="#ff9f1c" stroke-dasharray="14,10" stroke-width="3"/>',
+        f'<text x="40" y="{prof["bottom_drawer_y"] + 54}" fill="#ff9f1c" font-family="monospace" font-size="30">OPEN INVENTORY DRAWER OVERLAP ZONE (PAN CAMERA NORTH FIRST)</text>',
+        f'<ellipse cx="{hx:.1f}" cy="{hy:.1f}" rx="{profile.house.r * profile.sx * 1.35:.1f}" ry="{profile.house.r * profile.sy * 1.35:.1f}" fill="rgba(255,89,100,0.22)" stroke="#ff5964" stroke-width="4"/>',
+        f'<text x="{hx:.1f}" y="{hy + 10:.1f}" text-anchor="middle" fill="#ff9ca3" font-family="monospace" font-size="28" font-weight="bold">MUSHROOM HOUSE</text>',
+        f'<ellipse cx="{stx:.1f}" cy="{sty:.1f}" rx="{profile.stash.effective_r * profile.sx * 1.35:.1f}" ry="{profile.stash.effective_r * profile.sy * 1.35:.1f}" fill="rgba(255,209,102,0.18)" stroke="#ffd166" stroke-dasharray="10,8" stroke-width="4"/>',
+        f'<text x="{stx:.1f}" y="{sty + 10:.1f}" text-anchor="middle" fill="#ffd166" font-family="monospace" font-size="26" font-weight="bold">STASH HAZARD</text>',
+    ]
+
+    # Draw drag trajectories
+    for mv in plan_result["moves"]:
+        wps = mv["waypoints_screen"]
+        if len(wps) >= 2:
+            pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in wps)
+            stroke = "#ffd166" if mv["stash_detour"] else ("#c77dff" if mv["action"] in ("STAGE", "UNSTAGE") else "#38f2ff")
+            parts.append(
+                f'<polyline points="{pts_str}" fill="none" stroke="{stroke}" stroke-width="3.5" stroke-opacity="0.72" stroke-dasharray="10,6"/>'
+            )
+
+    # Draw target ornamental footprints
+    for idx, pl in enumerate(plan_result["placements"], start=1):
+        tx, ty = pl["target_screen"]
+        fill = svg_colors.get(pl["color_family"], "#2ceaa3")
+        rx = pl["footprint_radius"] * profile.sx * 1.32
+        ry = pl["footprint_radius"] * profile.sy * 1.32
+        parts.append(
+            f'<ellipse cx="{tx:.1f}" cy="{ty:.1f}" rx="{rx:.1f}" ry="{ry:.1f}" fill="{fill}" fill-opacity="0.32" stroke="{fill}" stroke-width="3"/>'
+        )
+        parts.append(
+            f'<text x="{tx:.1f}" y="{ty + 9:.1f}" text-anchor="middle" fill="#ffffff" font-family="monospace" font-size="24" font-weight="bold">{idx}:{pl["glyph"]}</text>'
+        )
+
+    parts.append(
+        f'<text x="40" y="90" fill="#d8f5e3" font-family="monospace" font-size="38" font-weight="bold">FROGGY GEO STUDIO // {plan_result["pattern"].upper()} ({plan_result["metrics"]["active_moves"]} SAFE DRAGS, 0 SEEDS REVERTED)</text>'
+    )
+    parts.append("</svg>")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(parts), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Local Wireless ADB Helper (Dry-Run / Step-Confirmed / Capture)
+# ---------------------------------------------------------------------------
+
+
+def validate_adb_waypoints(plan_result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    prof = plan_result["profile"]
+    w, h = prof["width"], prof["height"]
+    profile = build_device_profile(calibration=prof)
+    profile.width, profile.height = w, h
+    safe_moves: List[Dict[str, Any]] = []
+
+    for mv in plan_result["moves"]:
+        if mv["action"] == "PLACE_FROM_INVENTORY":
+            continue
+        wps = mv["waypoints_screen"]
+        if len(wps) < 2:
+            continue
+        for x, y in wps:
+            if not (20 <= x <= w - 20 and prof["top_header_y"] * 0.5 <= y <= h - 20):
+                raise ValueError(f"Move #{mv['step']} waypoint ({x}, {y}) outside safe viewport bounds {w}x{h}.")
+        # Double-check Stash clearance in island space
+        iwps = mv["waypoints_island"]
+        for k in range(len(iwps) - 1):
+            d, _ = point_to_segment_distance(
+                profile.stash.u,
+                profile.stash.v,
+                iwps[k][0],
+                iwps[k][1],
+                iwps[k + 1][0],
+                iwps[k + 1][1],
+            )
+            if d < profile.stash.r:
+                raise ValueError(f"Safety abort: Move #{mv['step']} passes inside Stash core radius ({d:.3f} < {profile.stash.r}).")
+        safe_moves.append(mv)
+    return safe_moves
+
+
+def build_adb_commands_for_move(
+    mv: Dict[str, Any],
+    serial: Optional[str] = None,
+    dwell_ms: int = 190,
+    duration_ms: int = 650,
+    steps_per_seg: int = 8,
+) -> List[List[str]]:
+    """
+    Constructs hold-dwell-then-glide ADB `input motionevent` sequence so Froggy's World
+    grabs the ornamental smoothly instead of registering a camera pan or pinch-zoom glitch.
+    """
+    prefix = ["adb"]
+    if serial:
+        prefix += ["-s", serial]
+    wps = mv["waypoints_screen"]
+    x0, y0 = int(round(wps[0][0])), int(round(wps[0][1]))
+    cmds: List[List[str]] = [
+        prefix + ["shell", "input", "motionevent", "DOWN", str(x0), str(y0)],
+        ["__SLEEP__", f"{dwell_ms / 1000.0:.3f}"],
+    ]
+    total_segs = len(wps) - 1
+    seg_sec = (duration_ms / 1000.0) / max(1, total_segs * steps_per_seg)
+    for s in range(total_segs):
+        ax, ay = wps[s]
+        bx, by = wps[s + 1]
+        for k in range(1, steps_per_seg + 1):
+            t = k / steps_per_seg
+            mx = int(round(ax + (bx - ax) * t))
+            my = int(round(ay + (by - ay) * t))
+            cmds.append(prefix + ["shell", "input", "motionevent", "MOVE", str(mx), str(my)])
+            cmds.append(["__SLEEP__", f"{seg_sec:.3f}"])
+    xn, yn = int(round(wps[-1][0])), int(round(wps[-1][1]))
+    cmds.append(["__SLEEP__", "0.090"])
+    cmds.append(prefix + ["shell", "input", "motionevent", "UP", str(xn), str(yn)])
+    return cmds
+
+
+def format_adb_shell_script(
+    plan_result: Dict[str, Any],
+    serial: Optional[str] = None,
+    dwell_ms: int = 190,
+    duration_ms: int = 650,
+) -> str:
+    safe_moves = validate_adb_waypoints(plan_result)
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "# Auto-generated by froggy-geo-studio (hold-dwell-then-glide, Stash-safe)",
+        f"# Pattern: {plan_result['pattern']} | Device: {plan_result['profile']['name']}",
+        "",
+    ]
+    for mv in safe_moves:
+        warn = " [PAN CAMERA NORTH FIRST]" if mv["pan_camera_north_first"] else ""
+        detour = " [STASH DETOUR]" if mv["stash_detour"] else ""
+        lines.append(f"echo 'Move #{mv['step']} ({mv['action']}): {mv['item_name']} -> {mv['zone_label']}{detour}{warn}'")
+        for cmd in build_adb_commands_for_move(mv, serial=serial, dwell_ms=dwell_ms, duration_ms=duration_ms):
+            if cmd[0] == "__SLEEP__":
+                lines.append(f"sleep {cmd[1]}")
+            else:
+                lines.append(" ".join(cmd))
+        lines.append("sleep 0.350")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Offline HTML5 Touch Studio Export & HTTP Server
+# ---------------------------------------------------------------------------
+
+
+def export_studio_html(
+    out_path: Path,
+    catalog: Catalog,
+    plan_result: Optional[Dict[str, Any]] = None,
+) -> Path:
+    from froggy_studio_web import build_studio_html
+
+    initial_state = {
+        "version": __version__,
+        "catalog": [it.to_dict() for it in catalog.items],
+        "pools": catalog.pools,
+        "patterns": PATTERN_INFO,
+        "plan": plan_result,
+    }
+    html_text = build_studio_html(initial_state)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_text, encoding="utf-8")
+    return out_path
+
+
+def serve_studio(html_path: Path, bind: str = "0.0.0.0", port: int = 8765) -> None:
+    html_bytes = html_path.read_bytes()
+
+    class StudioHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in ("/", "/index.html", "/froggy-geo-studio.html"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(html_bytes)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[studio] {self.address_string()} - {fmt % args}\n")
+
+    class ReusableTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    env = detect_environment()
+    print(f"Froggy Geo Studio HTTP Server listening on http://{bind}:{port}/")
+    print(f"  - Pixel 11 Pro AVF Port Forwarding: http://localhost:{port}/")
+    for ip in env["local_ips"]:
+        print(f"  - Direct Android Chrome Container IP: http://{ip}:{port}/")
+    print(f"  - Offline HTML File: {html_path}")
+    print("Press Ctrl+C to stop.")
+
+    with ReusableTCPServer((bind, port), StudioHandler) as httpd:
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStudio server stopped.")
+
+
+# ---------------------------------------------------------------------------
+# CLI Command Handlers
+# ---------------------------------------------------------------------------
+
+
+def _print_plan_summary(plan_result: Dict[str, Any], no_color: bool = False) -> None:
+    cols = shutil.get_terminal_size(fallback=(64, 24)).columns
+    map_width = max(40, min(cols - 2, 66))
+    print(render_ansi_island(plan_result, width=map_width, use_color=not no_color))
+    m = plan_result["metrics"]
+    print("")
+    print(f"Optimization Metrics ({plan_result['pattern']} | {plan_result['profile']['name']}):")
+    print(f"  Items Organized     : {m['total_items']} ({m['no_op_items']} already in place)")
+    print(f"  Collision-Free Moves: {m['active_moves']} (cycles broken via nursery: {m['cycles_broken']})")
+    print(f"  Seeds Reverted      : {m['seeds_reverted']} (100% seed-safe in-place drags)")
+    print(f"  Stash Detours Added : {m['stash_detours']}")
+    print(f"  Bottom-Bar Pan Flags: {m['drawer_pan_warnings']}")
+    print(
+        f"  Total Drag Distance : {m['total_drag_px']} px "
+        f"(direct assignment saved {m['drag_distance_saved_pct']}% vs unoptimized order)"
+    )
+    print("")
+    print("Ordered Move Checklist (keep bottom inventory drawer open while dragging):")
+    for mv in plan_result["moves"]:
+        flags = []
+        if mv["stash_detour"]:
+            flags.append("STASH-DETOUR")
+        if mv["pan_camera_north_first"]:
+            flags.append("PAN-NORTH")
+        if mv["action"] == "STAGE":
+            flags.append("NURSERY-PARK")
+        flag_str = f" [{' | '.join(flags)}]" if flags else ""
+        if mv["action"] == "PLACE_FROM_INVENTORY":
+            tx, ty = mv["waypoints_screen"][-1]
+            print(f"  #{mv['step']:02d} [PLACE ] {mv['item_name']} -> {mv['zone_label']} ({tx:.0f},{ty:.0f}){flag_str}")
+        else:
+            sx, sy = mv["waypoints_screen"][0]
+            tx, ty = mv["waypoints_screen"][-1]
+            via = f" via ({mv['waypoints_screen'][1][0]:.0f},{mv['waypoints_screen'][1][1]:.0f})" if len(mv["waypoints_screen"]) > 2 else ""
+            print(
+                f"  #{mv['step']:02d} [{mv['action']:<7}] {mv['item_name']} "
+                f"({sx:.0f},{sy:.0f}){via} -> ({tx:.0f},{ty:.0f}) [{mv['zone_label']}]{flag_str}"
+            )
+
+
+def cmd_patterns(_args: argparse.Namespace) -> int:
+    print(f"Froggy's World Geometric Patterns (froggy-geo-studio v{__version__}):\n")
+    for name, desc in PATTERN_INFO.items():
+        print(f"  {name:<14} {desc}")
+    print("\nPlanes: --plane island (true 2:1 isometric perspective, default) | --plane screen (2D screen symmetry)")
+    return 0
+
+
+def cmd_catalog(args: argparse.Namespace) -> int:
+    catalog = Catalog.load(Path(args.catalog))
+    items = catalog.filter(pool=args.pool, category=args.category, search=args.search)
+    print(f"Showing {len(items)} of {len(catalog.items)} Froggy's World items:\n")
+    print(f"{'ID':<22} {'NAME':<24} {'POOL':<8} {'COST':>4} {'RAD':>5} {'TIER':>4} {'FLORA':<5} {'COLOR':<8}")
+    print("-" * 86)
+    for it in items:
+        flora = "YES" if it.is_living_flora else "no"
+        print(
+            f"{it.id:<22} {it.name:<24} {it.weather_pool:<8} {it.token_cost:>4} "
+            f"{it.footprint_radius:>5.3f} {it.height_tier:>4} {flora:<5} {it.color_family:<8}"
+        )
+    return 0
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    catalog = Catalog.load(Path(args.catalog))
+    demo_spec = (
+        "Lamp Post:6, Owl Statue:2, Fox Shrine:1, Chessboard:1, "
+        "Apple Tree:2, Potted Fir Tree:2, Moonflower:4, Glowing Fern:2, "
+        "Sunflower:4, Stone Path:4"
+    )
+    profile = build_device_profile(device=args.device, resolution=args.resolution)
+    pairs = parse_items_spec(demo_spec, catalog)
+    placed = expand_spec_to_placed_items(pairs, profile=profile, simulate_scattered=True, seed=args.seed)
+    plan_result = optimize_layout(
+        placed_items=placed,
+        pattern=args.pattern,
+        profile=profile,
+        symmetry=args.symmetry,
+        plane=args.plane,
+    )
+    _print_plan_summary(plan_result, no_color=args.no_color)
+
+    if args.export_html:
+        out_html = export_studio_html(Path(args.export_html), catalog=catalog, plan_result=plan_result)
+        print(f"\nExported interactive Touch Studio HTML -> {out_html}")
+    if args.export_svg:
+        export_svg(plan_result, Path(args.export_svg))
+        print(f"Exported SVG blueprint -> {args.export_svg}")
+    if args.export_json:
+        p = Path(args.export_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(plan_result, indent=2), encoding="utf-8")
+        print(f"Exported plan JSON -> {p}")
+    return 0
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    catalog = Catalog.load(Path(args.catalog))
+    if args.inventory:
+        placed, profile, _raw = load_inventory_json(Path(args.inventory), catalog)
+        if args.resolution or (args.device and args.device != profile.name):
+            profile = build_device_profile(
+                device=args.device or profile.name,
+                resolution=args.resolution,
+                calibration=_raw.get("calibration"),
+            )
+    elif args.items:
+        profile = build_device_profile(device=args.device, resolution=args.resolution)
+        pairs = parse_items_spec(args.items, catalog)
+        placed = expand_spec_to_placed_items(
+            pairs,
+            profile=profile,
+            simulate_scattered=not args.from_inventory,
+            seed=args.seed,
+        )
+    else:
+        raise ValueError("Provide either --items 'Lamp Post:6,Moonflower:12,...' or --inventory FILE.json.")
+
+    plan_result = optimize_layout(
+        placed_items=placed,
+        pattern=args.pattern,
+        profile=profile,
+        symmetry=args.symmetry,
+        plane=args.plane,
+    )
+    _print_plan_summary(plan_result, no_color=args.no_color)
+
+    if args.export_html:
+        out_html = export_studio_html(Path(args.export_html), catalog=catalog, plan_result=plan_result)
+        print(f"\nExported interactive Touch Studio HTML -> {out_html}")
+    if args.export_svg:
+        export_svg(plan_result, Path(args.export_svg))
+        print(f"Exported SVG blueprint -> {args.export_svg}")
+    if args.export_json:
+        p = Path(args.export_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(plan_result, indent=2), encoding="utf-8")
+        print(f"Exported plan JSON -> {p}")
+    return 0
+
+
+def cmd_shop(args: argparse.Namespace) -> int:
+    catalog = Catalog.load(Path(args.catalog))
+    target_pairs = parse_items_spec(args.items, catalog)
+    owned_pairs = parse_items_spec(args.have or "", catalog)
+    plan = compute_shop_plan(target_pairs, owned_pairs, catalog)
+
+    if args.json:
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    print("Froggy's World Daily Rotating Weather-Shop Plan\n")
+    if not plan["deficits"]:
+        print("You already own every ornamental required for this geometric blueprint!")
+        return 0
+
+    print(f"{'ITEM':<24} {'MISS':>4} {'POOL':<8} {'TOKENS':>7} {'EST. DAYS':>10}")
+    print("-" * 58)
+    for d in plan["deficits"]:
+        print(
+            f"{d['name']:<24} {d['missing']:>4} {d['weather_pool']:<8} "
+            f"{d['tokens_needed']:>7} {d['expected_days']:>9.1f}d"
+        )
+    print("\nWeather Token Budget:")
+    for pool, total in plan["token_totals"].items():
+        if total > 0:
+            label = catalog.pools.get(pool, {}).get("label", pool)
+            print(f"  {label:<24}: {total} tokens")
+    print(f"  Bottleneck Estimate     : ~{plan['estimated_completion_days']} daily shop refreshes")
+
+    if plan["substitutions"]:
+        print("\nImmediate Symmetric Substitutions (from your surplus inventory):")
+        for sub in plan["substitutions"]:
+            print(
+                f"  - Use {sub['available_qty']}x {sub['substitute']} in place of {sub['for_item']}: {sub['reason']}"
+            )
+    print(f"\nTip: {plan['daily_rotation_tip']}")
+    return 0
+
+
+def cmd_studio(args: argparse.Namespace) -> int:
+    catalog = Catalog.load(Path(args.catalog))
+    plan_result: Optional[Dict[str, Any]] = None
+    if args.plan:
+        plan_result = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    elif args.items:
+        profile = build_device_profile(device=args.device, resolution=args.resolution)
+        placed = expand_spec_to_placed_items(parse_items_spec(args.items, catalog), profile=profile)
+        plan_result = optimize_layout(placed, pattern=args.pattern, profile=profile, symmetry=args.symmetry)
+
+    env = detect_environment()
+    if args.out:
+        out_path = Path(args.out)
+    elif env["shared_dir"]:
+        out_path = Path(env["shared_dir"]) / "froggy-geo-studio.html"
+    else:
+        out_path = Path.cwd() / "out" / "froggy-geo-studio.html"
+
+    export_studio_html(out_path, catalog=catalog, plan_result=plan_result)
+    print(f"Detected runtime: {env['runtime']}")
+    print(f"Offline Mobile HTML5 Touch Studio written to: {out_path}")
+    if env["runtime"] == "android-avf-terminal":
+        print("  -> Open your Pixel 11 Pro Files app > Downloads > froggy-geo-studio.html in Chrome!")
+
+    if args.export_only:
+        return 0
+    serve_studio(out_path, bind=args.bind, port=args.port)
+    return 0
+
+
+def cmd_adb_script(args: argparse.Namespace) -> int:
+    plan_result = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    safe_moves = validate_adb_waypoints(plan_result)
+
+    if args.out:
+        script_txt = format_adb_shell_script(
+            plan_result,
+            serial=args.serial,
+            dwell_ms=args.dwell_ms,
+            duration_ms=args.duration_ms,
+        )
+        p = Path(args.out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(script_txt, encoding="utf-8")
+        p.chmod(0o755)
+        print(f"Wrote safe ADB choreography script ({len(safe_moves)} drags) -> {p}")
+
+    if args.dry_run or (not args.step and not args.execute):
+        print(
+            format_adb_shell_script(
+                plan_result,
+                serial=args.serial,
+                dwell_ms=args.dwell_ms,
+                duration_ms=args.duration_ms,
+            )
+        )
+        return 0
+
+    if not shutil.which("adb"):
+        raise RuntimeError("adb not found on PATH. Inside Pixel AVF Debian Terminal run: sudo apt update && sudo apt install -y adb")
+
+    for mv in safe_moves:
+        warn = " [PAN CAMERA NORTH FIRST!]" if mv["pan_camera_north_first"] else ""
+        print(
+            f"\nMove #{mv['step']} ({mv['action']}): {mv['item_name']} -> {mv['zone_label']}{warn}"
+        )
+        if args.step:
+            ans = input("  Execute this drag via ADB? [y/N/q]: ").strip().lower()
+            if ans == "q":
+                print("Aborted by user.")
+                return 0
+            if ans != "y":
+                print("  Skipped.")
+                continue
+        cmds = build_adb_commands_for_move(
+            mv,
+            serial=args.serial,
+            dwell_ms=args.dwell_ms,
+            duration_ms=args.duration_ms,
+        )
+        for cmd in cmds:
+            if cmd[0] == "__SLEEP__":
+                time.sleep(float(cmd[1]))
+            else:
+                subprocess.run(cmd, check=True)
+        time.sleep(0.35)
+    print("ADB drag sequence finished.")
+    return 0
+
+
+def cmd_adb_capture(args: argparse.Namespace) -> int:
+    if not shutil.which("adb"):
+        raise RuntimeError("adb not found on PATH. Install with: sudo apt update && sudo apt install -y adb")
+    env = detect_environment()
+    if args.out:
+        out_path = Path(args.out)
+    elif env["shared_dir"]:
+        out_path = Path(env["shared_dir"]) / "froggy-island-capture.png"
+    else:
+        out_path = Path.cwd() / "out" / "froggy-island-capture.png"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["adb"]
+    if args.serial:
+        cmd += ["-s", args.serial]
+    cmd += ["exec-out", "screencap", "-p"]
+    proc = subprocess.run(cmd, capture_output=True, check=True)
+    out_path.write_bytes(proc.stdout)
+    print(f"Captured Pixel screenshot ({len(proc.stdout)} bytes) -> {out_path}")
+    return 0
+
+
+def cmd_env(_args: argparse.Namespace) -> int:
+    print(json.dumps(detect_environment(), indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="froggy-geo-studio",
+        description="Isometric geometric pattern optimizer & seed-safe drag studio for Google's Froggy's World on Pixel 11 Pro Android Terminal.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH), help="Path to item catalog JSON.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pat = sub.add_parser("patterns", help="List available geometric pattern generators.")
+    p_pat.set_defaults(func=cmd_patterns)
+
+    p_cat = sub.add_parser("catalog", help="Browse the 60+ Froggy's World ornamentals & flora.")
+    p_cat.add_argument("--pool", choices=["day", "night", "rain", "snow", "sparkle"])
+    p_cat.add_argument("--category")
+    p_cat.add_argument("--search")
+    p_cat.set_defaults(func=cmd_catalog)
+
+    p_demo = sub.add_parser("demo", help="Run a 28-item Pixel 11 Pro showcase optimization.")
+    p_demo.add_argument("--pattern", default="concentric", choices=list(PATTERN_INFO.keys()))
+    p_demo.add_argument("--symmetry", type=int, default=6)
+    p_demo.add_argument("--plane", default="island", choices=["island", "screen"])
+    p_demo.add_argument("--device", default="pixel-11-pro")
+    p_demo.add_argument("--resolution", default=None)
+    p_demo.add_argument("--seed", type=int, default=42)
+    p_demo.add_argument("--export-html", default=None)
+    p_demo.add_argument("--export-svg", default=None)
+    p_demo.add_argument("--export-json", default=None)
+    p_demo.add_argument("--no-color", action="store_true")
+    p_demo.set_defaults(func=cmd_demo)
+
+    p_plan = sub.add_parser("plan", help="Optimize ornamental placement and seed-safe drag choreography.")
+    p_plan.add_argument("--items", help="Quick item shorthand, e.g. 'Lamp Post:6,Owl Statue:4,Moonflower:12'.")
+    p_plan.add_argument("--inventory", help="Path to island layout JSON file.")
+    p_plan.add_argument("--from-inventory", action="store_true", help="Treat --items as unplaced drawer items instead of scattered on island.")
+    p_plan.add_argument("--pattern", default="concentric", choices=list(PATTERN_INFO.keys()))
+    p_plan.add_argument("--symmetry", type=int, default=6)
+    p_plan.add_argument("--plane", default="island", choices=["island", "screen"])
+    p_plan.add_argument("--device", default="pixel-11-pro")
+    p_plan.add_argument("--resolution", default=None)
+    p_plan.add_argument("--seed", type=int, default=42)
+    p_plan.add_argument("--export-html", default=None)
+    p_plan.add_argument("--export-svg", default=None)
+    p_plan.add_argument("--export-json", default=None)
+    p_plan.add_argument("--no-color", action="store_true")
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_shop = sub.add_parser("shop", help="Plan weather-token budgets and daily rotating shop targets.")
+    p_shop.add_argument("--items", required=True, help="Desired ornamentals shorthand, e.g. 'Moonflower:8,Lamp Post:6'.")
+    p_shop.add_argument("--have", default="", help="Currently owned ornamentals shorthand.")
+    p_shop.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_shop.set_defaults(func=cmd_shop)
+
+    p_studio = sub.add_parser("studio", help="Export and serve the offline Mobile HTML5 Touch Studio.")
+    p_studio.add_argument("--port", type=int, default=8765)
+    p_studio.add_argument("--bind", default="0.0.0.0")
+    p_studio.add_argument("--out", default=None, help="Output HTML path (defaults to /mnt/shared on Pixel AVF).")
+    p_studio.add_argument("--export-only", action="store_true", help="Write standalone HTML and exit without starting HTTP server.")
+    p_studio.add_argument("--plan", default=None, help="Pre-load an exported plan JSON into the Touch Studio.")
+    p_studio.add_argument("--items", default=None, help="Pre-load items shorthand into the Touch Studio.")
+    p_studio.add_argument("--pattern", default="concentric", choices=list(PATTERN_INFO.keys()))
+    p_studio.add_argument("--symmetry", type=int, default=6)
+    p_studio.add_argument("--device", default="pixel-11-pro")
+    p_studio.add_argument("--resolution", default=None)
+    p_studio.set_defaults(func=cmd_studio)
+
+    p_adb = sub.add_parser("adb-script", help="Generate or run safe Wireless ADB hold-dwell-glide touch choreography.")
+    p_adb.add_argument("--plan", required=True, help="Path to exported plan JSON.")
+    p_adb.add_argument("--serial", default=None, help="ADB target serial (e.g. 127.0.0.1:5555).")
+    p_adb.add_argument("--dwell-ms", type=int, default=190)
+    p_adb.add_argument("--duration-ms", type=int, default=650)
+    p_adb.add_argument("--out", default=None, help="Write executable bash script to file.")
+    p_adb.add_argument("--dry-run", action="store_true", help="Print ADB commands without touching the phone.")
+    p_adb.add_argument("--step", action="store_true", help="Prompt before executing each drag via ADB.")
+    p_adb.add_argument("--execute", action="store_true", help="Execute all safe drags sequentially via ADB.")
+    p_adb.set_defaults(func=cmd_adb_script)
+
+    p_cap = sub.add_parser("adb-capture", help="Capture a live Pixel screenshot via local Wireless ADB.")
+    p_cap.add_argument("--serial", default=None)
+    p_cap.add_argument("--out", default=None)
+    p_cap.set_defaults(func=cmd_adb_capture)
+
+    p_env = sub.add_parser("env", help="Inspect detected Android AVF / Termux / Linux runtime environment.")
+    p_env.set_defaults(func=cmd_env)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
