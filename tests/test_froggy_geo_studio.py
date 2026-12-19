@@ -547,5 +547,115 @@ class TestPurePngVisionAndAutopilot(unittest.TestCase):
         self.assertIn("nexuslauncher", res_stop["abort_reason"])
 
 
+class TestQrAndAutoPairing(unittest.TestCase):
+    def setUp(self) -> None:
+        import froggy_autopilot as fap
+        import froggy_qr as fqr
+
+        self.fap = fap
+        self.fqr = fqr
+
+    def test_qr_png_decodes_byte_for_byte_with_zbarimg(self) -> None:
+        payload = self.fqr.build_adb_qr_payload("TestPass99", service="studio-froggy")
+        self.assertEqual(payload, "WIFI:T:ADB;S:studio-froggy;P:TestPass99;;")
+        ansi = self.fqr.render_qr_ansi(payload, border=2)
+        self.assertIn("█", ansi)
+
+        png_bytes = self.fqr.render_qr_png(payload, scale=8, border=4)
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        if Path("/usr/bin/zbarimg").is_file():
+            with tempfile.NamedTemporaryFile(suffix=".png") as tf:
+                tf.write(png_bytes)
+                tf.flush()
+                decoded = subprocess.check_output(
+                    ["/usr/bin/zbarimg", "--quiet", "--raw", tf.name],
+                    text=True,
+                ).strip()
+                self.assertEqual(decoded, payload)
+
+    def test_async_port_diff_detects_baseline_and_new_pairing_port(self) -> None:
+        import socket
+
+        s_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s_conn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s_conn.bind(("127.0.0.1", 0))
+        s_conn.listen(4)
+        p_conn = s_conn.getsockname()[1]
+
+        s_pair = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s_pair.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            lo = max(1024, p_conn - 150)
+            hi = min(65535, p_conn + 150)
+            baseline = set(
+                self.fap.scan_open_tcp_ports(
+                    "127.0.0.1", port_min=lo, port_max=hi, concurrency=128, timeout_sec=0.05, extra_ports=()
+                )
+            )
+            self.assertIn(p_conn, baseline)
+
+            # Bind second port nearby to simulate Android opening PairingServer
+            p_pair = None
+            for cand in range(lo, hi + 1):
+                if cand in baseline:
+                    continue
+                try:
+                    s_pair.bind(("127.0.0.1", cand))
+                    s_pair.listen(4)
+                    p_pair = cand
+                    break
+                except OSError:
+                    continue
+            self.assertIsNotNone(p_pair)
+
+            after = set(
+                self.fap.scan_open_tcp_ports(
+                    "127.0.0.1", port_min=lo, port_max=hi, concurrency=128, timeout_sec=0.05, extra_ports=()
+                )
+            )
+            diff = after - baseline
+            self.assertIn(p_pair, diff)
+        finally:
+            s_conn.close()
+            s_pair.close()
+
+    def test_robust_adb_pair_stdin_fallback_and_failed_exit0_rejection(self) -> None:
+        from unittest import mock
+
+        class DummyProc:
+            def __init__(self, stdout: str, stderr: str = "", returncode: int = 0):
+                self.stdout = stdout
+                self.stderr = stderr
+                self.returncode = returncode
+
+        # Case 1: Positional arg fails with exit 0 ("Failed:"), stdin succeeds ("Successfully paired")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs.get("input")))
+            if cmd[:2] == ["adb", "start-server"] or cmd[:2] == ["adb", "kill-server"]:
+                return DummyProc("")
+            if kwargs.get("input"):
+                return DummyProc("Successfully paired to 192.168.0.1:37123 [guid=abc]")
+            return DummyProc("Failed: Unable to start pairing client", returncode=0)
+
+        with mock.patch.object(self.fap.subprocess, "run", side_effect=fake_run):
+            ok, out = self.fap.robust_adb_pair("192.168.0.1", 37123, "123456")
+            self.assertTrue(ok)
+            self.assertIn("Successfully paired", out)
+
+        # Case 2: Both return exit 0 with "Failed:" -> MUST return False (never false-positive!)
+        def fake_fail(cmd, **kwargs):
+            if cmd[:2] == ["adb", "start-server"] or cmd[:2] == ["adb", "kill-server"]:
+                return DummyProc("")
+            return DummyProc("Failed: Wrong password", returncode=0)
+
+        with mock.patch.object(self.fap.subprocess, "run", side_effect=fake_fail):
+            ok2, out2 = self.fap.robust_adb_pair("192.168.0.1", 37123, "000000")
+            self.assertFalse(ok2)
+            self.assertIn("Wrong password", out2)
+
+
 if __name__ == "__main__":
     unittest.main()

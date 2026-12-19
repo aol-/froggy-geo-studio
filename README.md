@@ -23,12 +23,12 @@ Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place d
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install `froggy-geo-studio` (`v1.1.0`)
+### 2. Install `froggy-geo-studio` (`v1.2.0`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.1.0.tar.gz
-tar -xzf froggy-geo-studio-v1.1.0.tar.gz
+curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.2.0.tar.gz
+tar -xzf froggy-geo-studio-v1.2.0.tar.gz
 cd froggy-geo-studio
 ./install.sh
 ```
@@ -44,12 +44,21 @@ cd froggy-geo-studio
 
 Because `droid@debian` runs inside an isolated Android Virtualization Framework (AVF) VM, you pair Android's built-in **Wireless Debugging (`adb`)** back to your own Pixel **once** (no PC required). After that, `froggy autopilot` runs in the background VM while *Froggy's World* is full-screen on your phone:
 
-### Step A — 1-Time Split-Screen Wireless ADB Pairing
+### Step A — Automated 1-Time Wireless ADB Pairing (Zero IP or Port Typing!)
+**Option 1 — Hands-Free Camera QR Auto-Pair (No Split Screen Needed!):**
+Display a pairing QR code on any PC/tablet screen (`froggy qr --token MyToken123`), then run on your Pixel 11 Pro Terminal:
 ```bash
-froggy adb-setup
+froggy autopilot --qr MyToken123 --pattern concentric
 ```
-1. Open **Split Screen** on your Pixel 11 Pro with **Settings → Developer options → Wireless debugging** on top and **Terminal** on the bottom.
-2. Tap **Pair device with pairing code**, enter the `IP:PORT` and 6-digit code in `froggy adb-setup`, then enter the main **Wireless debugging** connect port.
+Switch full-screen on your Pixel to **Settings → Developer options → Wireless debugging → Pair device with QR code** and point the camera at the QR code. `droid@debian` automatically detects the pairing port via mDNS + fast `asyncio` port-diff scanning, pairs, auto-connects to Android's dynamic debugging port, and launches *Froggy's World* immediately!
+
+**Option 2 — Single-Phone Auto-Port 6-Digit Mode (No PC Screen Needed):**
+```bash
+froggy adb-setup --code-mode
+```
+Open Split Screen with **Settings → Wireless debugging** and tap **Pair device with pairing code** — `froggy` auto-detects the IP and live pairing port in the background so you only type the **6 digits**, then auto-connects to the main Wireless Debugging port automatically!
+
+> Future runs of `froggy autopilot` automatically rediscover Android's randomized Wireless Debugging port — you never have to run `adb connect` manually again.
 
 ### Step B — Auto-Open *Froggy's World* & Arrange Owned Items Live
 ```bash

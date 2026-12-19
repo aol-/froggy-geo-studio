@@ -22,11 +22,14 @@ License: GPL-3.0-or-later
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -321,13 +324,407 @@ def detect_default_gateway_ip() -> Optional[str]:
         return None
 
 
+def _is_private_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        return addr.is_private and not addr.is_loopback
+    except ValueError:
+        return False
+
+
+def detect_resolv_nameserver_ips() -> List[str]:
+    ips: List[str] = []
+    resolv = Path("/etc/resolv.conf")
+    if resolv.is_file():
+        try:
+            for line in resolv.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r"^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)", line)
+                if m and _is_private_ipv4(m.group(1)) and m.group(1) not in ips:
+                    ips.append(m.group(1))
+        except OSError:
+            pass
+    return ips
+
+
+def _encode_dns_name(name: str) -> bytes:
+    out = bytearray()
+    for label in name.strip(".").split("."):
+        b = label.encode("ascii")
+        out.append(len(b))
+        out.extend(b)
+    out.append(0)
+    return bytes(out)
+
+
+def _decode_dns_name(pkt: bytes, off: int) -> Tuple[str, int]:
+    labels: List[str] = []
+    jumped = False
+    orig_next = off
+    seen = 0
+    while off < len(pkt) and seen < 64:
+        seen += 1
+        ln = pkt[off]
+        if ln == 0:
+            off += 1
+            if not jumped:
+                orig_next = off
+            break
+        if (ln & 0xC0) == 0xC0:
+            if off + 1 >= len(pkt):
+                break
+            ptr = ((ln & 0x3F) << 8) | pkt[off + 1]
+            if not jumped:
+                orig_next = off + 2
+                jumped = True
+            off = ptr
+        else:
+            off += 1
+            labels.append(pkt[off : off + ln].decode("utf-8", errors="ignore"))
+            off += ln
+    return (".".join(labels), orig_next)
+
+
+def _query_raw_mdns_adb(timeout_sec: float = 0.8) -> Dict[str, List[Tuple[str, int, str]]]:
+    """Pure-Python UDP multicast DNS-SD query for Android Wireless Debugging services."""
+    out: Dict[str, List[Tuple[str, int, str]]] = {"pairing": [], "connect": []}
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(0.25)
+    except OSError:
+        return out
+
+    try:
+        # Build DNS-SD query packet with two PTR questions (unicast-response bit set)
+        header = struct.pack(">HHHHHH", 0, 0, 2, 0, 0, 0)
+        q1 = _encode_dns_name("_adb-tls-pairing._tcp.local") + struct.pack(">HH", 12, 0x8001)
+        q2 = _encode_dns_name("_adb-tls-connect._tcp.local") + struct.pack(">HH", 12, 0x8001)
+        sock.sendto(header + q1 + q2, ("224.0.0.251", 5353))
+
+        srvs: List[Tuple[str, str, int]] = []  # (svc_name, target_host, port)
+        a_recs: Dict[str, str] = {}
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                pkt, sender = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(pkt) < 12:
+                continue
+            _tid, _fl, qd, an, ns, ar = struct.unpack(">HHHHHH", pkt[:12])
+            off = 12
+            for _ in range(qd):
+                _, off = _decode_dns_name(pkt, off)
+                off += 4
+            for _ in range(an + ns + ar):
+                if off >= len(pkt):
+                    break
+                rname, off = _decode_dns_name(pkt, off)
+                if off + 10 > len(pkt):
+                    break
+                rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", pkt[off : off + 10])
+                off += 10
+                rdata_end = off + rdlen
+                if rtype == 33 and rdlen >= 6:  # SRV
+                    _prio, _wt, port = struct.unpack(">HHH", pkt[off : off + 6])
+                    target, _ = _decode_dns_name(pkt, off + 6)
+                    srvs.append((rname, target.lower(), port))
+                elif rtype == 1 and rdlen == 4:  # A
+                    ip = socket.inet_ntoa(pkt[off : off + 4])
+                    a_recs[rname.lower()] = ip
+                    a_recs.setdefault("__sender__", sender[0])
+                off = rdata_end
+
+        for rname, target, port in srvs:
+            ip = a_recs.get(target) or a_recs.get("__sender__")
+            if not ip or port <= 0:
+                continue
+            low = rname.lower()
+            if "_adb-tls-pairing" in low:
+                item = (ip, port, rname)
+                if item not in out["pairing"]:
+                    out["pairing"].append(item)
+            elif "_adb-tls-connect" in low:
+                item = (ip, port, rname)
+                if item not in out["connect"]:
+                    out["connect"].append(item)
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return out
+
+
+def discover_mdns_adb_services(timeout_sec: float = 0.8) -> Dict[str, List[Tuple[str, int, str]]]:
+    """
+    Multi-source mDNS discovery combining:
+      1) `adb mdns services`
+      2) Pure-Python UDP multicast DNS-SD query (224.0.0.251:5353)
+      3) `avahi-browse -rtp` (if installed)
+    """
+    res: Dict[str, List[Tuple[str, int, str]]] = {"pairing": [], "connect": []}
+
+    def _add(bucket: str, ip: str, port: int, name: str) -> None:
+        entry = (ip, port, name)
+        if entry not in res[bucket]:
+            res[bucket].append(entry)
+
+    # 1. Native `adb mdns services`
+    if shutil.which("adb"):
+        try:
+            proc = subprocess.run(
+                ["adb", "mdns", "services"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            for line in proc.stdout.splitlines():
+                m = re.search(
+                    r"^(\S+)\s+(_adb-tls-(?:pairing|connect)\._tcp\.?)\s+(\d+\.\d+\.\d+\.\d+):(\d+)",
+                    line.strip(),
+                )
+                if m:
+                    name, svc_type, ip, port_s = m.groups()
+                    bucket = "pairing" if "pairing" in svc_type else "connect"
+                    _add(bucket, ip, int(port_s), name)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # 2. Pure-Python raw UDP mDNS
+    raw_res = _query_raw_mdns_adb(timeout_sec=timeout_sec)
+    for bucket in ("pairing", "connect"):
+        for ip, port, name in raw_res[bucket]:
+            _add(bucket, ip, port, name)
+
+    # 3. Optional avahi-browse
+    if shutil.which("avahi-browse"):
+        for svc, bucket in (("_adb-tls-pairing._tcp", "pairing"), ("_adb-tls-connect._tcp", "connect")):
+            try:
+                proc = subprocess.run(
+                    ["avahi-browse", "-rtp", svc],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                for line in proc.stdout.splitlines():
+                    if not line.startswith("="):
+                        continue
+                    cols = line.split(";")
+                    if len(cols) >= 9 and cols[2] == "IPv4" and cols[8].isdigit():
+                        _add(bucket, cols[7], int(cols[8]), cols[3])
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    return res
+
+
+def scan_open_tcp_ports(
+    host_ip: str,
+    port_min: int = 30000,
+    port_max: int = 60999,
+    concurrency: int = 256,
+    timeout_sec: float = 0.06,
+    extra_ports: Sequence[int] = (5555,),
+) -> List[int]:
+    """
+    Fast pure-Python asyncio concurrent TCP port probe on `host_ip` across Android's
+    ephemeral Wireless Debugging port range. Works even when mDNS multicast is
+    blocked across AVF crosvm virtual NAT.
+    """
+    ports_to_check = list(dict.fromkeys(list(extra_ports) + list(range(port_min, port_max + 1))))
+
+    async def _runner() -> List[int]:
+        sem = asyncio.Semaphore(max(16, concurrency))
+        open_ports: List[int] = []
+
+        async def _probe(port: int) -> None:
+            async with sem:
+                try:
+                    fut = asyncio.open_connection(host_ip, port)
+                    reader, writer = await asyncio.wait_for(fut, timeout=timeout_sec)
+                    open_ports.append(port)
+                    writer.close()
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), timeout=0.02)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    del reader
+                except Exception:  # noqa: BLE001
+                    pass
+
+        # Chunk tasks to keep peak memory small on phone VM
+        chunk_size = 2048
+        for start in range(0, len(ports_to_check), chunk_size):
+            batch = ports_to_check[start : start + chunk_size]
+            await asyncio.gather(*(_probe(p) for p in batch))
+        return sorted(open_ports)
+
+    return asyncio.run(_runner())
+
+
+def detect_candidate_host_ips(extra_host: Optional[str] = None) -> List[str]:
+    ips: List[str] = []
+
+    def _push(ip: Optional[str]) -> None:
+        if ip and ip not in ips:
+            ips.append(ip)
+
+    if extra_host:
+        _push(extra_host.split(":")[0].strip())
+
+    cfg = load_adb_config()
+    _push(cfg.get("last_ip"))
+
+    # Any mDNS-advertised IP
+    mdns = discover_mdns_adb_services(timeout_sec=0.45)
+    for bucket in ("pairing", "connect"):
+        for ip, _p, _n in mdns[bucket]:
+            _push(ip)
+
+    # AVF virtual host gateway IP (direct bridge to Android host 0.0.0.0 sockets)
+    _push(detect_default_gateway_ip())
+    for ns in detect_resolv_nameserver_ips():
+        _push(ns)
+
+    # On Termux (non-VM native Android), loopback hits host adbd directly
+    if os.environ.get("TERMUX_VERSION") or Path("/data/data/com.termux").exists():
+        _push("127.0.0.1")
+
+    return ips
+
+
+def _ensure_adb_server_ready(restart: bool = False) -> None:
+    android_dir = Path.home() / ".android"
+    android_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        android_dir.chmod(0o700)
+    except OSError:
+        pass
+    if restart:
+        subprocess.run(["adb", "kill-server"], capture_output=True, text=True, timeout=5, check=False)
+    subprocess.run(["adb", "start-server"], capture_output=True, text=True, timeout=8, check=False)
+
+
+def robust_adb_pair(ip: str, port: int, password: str) -> Tuple[bool, str]:
+    """
+    Executes `adb pair <ip>:<port>` robustly:
+      - Ensures ~/.android (0700) and fresh adb daemon.
+      - Tries positional password first, then stdin fallback.
+      - Verifies 'successfully paired' in output (never trusts returncode 0 alone).
+      - Retries once after `adb kill-server && adb start-server` on protocol faults.
+    """
+    addr = f"{ip}:{port}"
+    _ensure_adb_server_ready(restart=False)
+    last_out = ""
+
+    for attempt in range(2):
+        # Try 1: positional argv password (standard Android SDK 30+)
+        proc = subprocess.run(
+            ["adb", "pair", addr, password],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        last_out = out
+        if "successfully paired" in out.lower():
+            return (True, out)
+
+        # Try 2: stdin password prompt (older/custom Debian adb builds)
+        proc2 = subprocess.run(
+            ["adb", "pair", addr],
+            input=f"{password}\n",
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        out2 = (proc2.stdout + "\n" + proc2.stderr).strip()
+        if out2:
+            last_out = out2
+        if "successfully paired" in out2.lower():
+            return (True, out2)
+
+        # On stale daemon/TLS protocol fault, recycle adb server once and retry
+        low = last_out.lower()
+        if attempt == 0 and any(k in low for k in ("protocol fault", "unable to start", "daemon", "offline")):
+            _ensure_adb_server_ready(restart=True)
+            continue
+        break
+
+    return (False, last_out)
+
+
+def auto_discover_and_connect(
+    candidate_ips: Sequence[str],
+    extra_ports: Optional[Dict[str, Sequence[int]]] = None,
+) -> Optional[str]:
+    """
+    Automatically finds and connects to the Pixel's active dynamic Wireless Debugging
+    connect port via mDNS + fast asyncio TCP scan across candidate host IPs.
+    """
+    ctrl = AdbController()
+    existing = ctrl.list_devices()
+    if existing:
+        serial = existing[0]
+        ip_part = serial.rsplit(":", 1)[0] if ":" in serial else ""
+        save_adb_config({"last_serial": serial, "last_ip": ip_part})
+        return serial
+
+    targets: List[Tuple[str, int]] = []
+    # 1. mDNS advertised connect endpoints first
+    mdns = discover_mdns_adb_services(timeout_sec=0.6)
+    for ip, port, _name in mdns["connect"]:
+        targets.append((ip, port))
+
+    # 2. Known baseline/extra ports
+    if extra_ports:
+        for ip, ports in extra_ports.items():
+            for p in ports:
+                if (ip, p) not in targets:
+                    targets.append((ip, p))
+
+    # 3. Fast asyncio open-port probe across candidate host IPs
+    for ip in candidate_ips:
+        for p in scan_open_tcp_ports(ip):
+            if (ip, p) not in targets:
+                targets.append((ip, p))
+
+    for ip, port in targets:
+        addr = f"{ip}:{port}"
+        proc = subprocess.run(
+            ["adb", "connect", addr],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = (proc.stdout + proc.stderr).lower()
+        if "connected to" in out or "already connected" in out:
+            devs = ctrl.list_devices()
+            if addr in devs or devs:
+                serial = addr if addr in devs else devs[0]
+                save_adb_config({"last_serial": serial, "last_ip": ip})
+                return serial
+    return None
+
+
 class AdbSafetyAbort(RuntimeError):
     """Raised immediately when the user switches away from Froggy's World."""
 
 
 class AdbController:
-    def __init__(self, serial: Optional[str] = None):
+    def __init__(self, serial: Optional[str] = None, host_hint: Optional[str] = None):
         self.serial = serial
+        self.host_hint = host_hint
 
     @staticmethod
     def ensure_adb_installed(auto_install: bool = False) -> str:
@@ -368,6 +765,7 @@ class AdbController:
 
     def ensure_connected(self) -> str:
         self.ensure_adb_installed(auto_install=False)
+        _ensure_adb_server_ready(restart=False)
         devs = self.list_devices()
         if self.serial:
             if self.serial in devs:
@@ -391,9 +789,19 @@ class AdbController:
                 self.serial = saved
                 return saved
 
+        # Automatic dynamic-port rediscovery (handles randomized Wireless Debugging ports!)
+        cand_ips = detect_candidate_host_ips(extra_host=self.host_hint)
+        if cand_ips:
+            print("Auto-discovering active Pixel Wireless Debugging port...")
+            found = auto_discover_and_connect(cand_ips)
+            if found:
+                self.serial = found
+                print(f"Auto-connected to Pixel ({found})!")
+                return found
+
         raise RuntimeError(
             "No connected Pixel ADB device found.\n"
-            "Run 'froggy adb-setup' once in Split Screen with Wireless Debugging."
+            "Run 'froggy adb-setup --qr' to auto-pair via camera QR (no typing or Split Screen!)."
         )
 
     def shell(self, command: str, timeout: float = 15.0) -> str:
@@ -506,89 +914,223 @@ class AdbController:
         self.shell(" && ".join(parts), timeout=20.0)
 
 
-def interactive_wireless_setup(auto_install: bool = False) -> int:
-    """Guided 50-col Split-Screen Wireless Debugging pairing wizard for Pixel 11 Pro."""
+def auto_pair_workflow(
+    qr_token: Optional[str] = None,
+    host_hint: Optional[str] = None,
+    code_mode: bool = False,
+    auto_install: bool = True,
+    timeout_sec: int = 90,
+) -> int:
+    """
+    Fully automated Wireless ADB pairing & dynamic-port connection workflow:
+      - Auto-installs adb if missing.
+      - Auto-connects immediately if already paired (no re-pairing needed!).
+      - Discovers host IP & open Wireless Debugging ports via mDNS + fast asyncio TCP scan.
+      - QR Mode (default): zero-typing background pairing while you scan QR full-screen!
+      - 6-Digit Auto-Port Mode (--code-mode): detects pairing port automatically in background,
+        asks ONLY for the 6-digit code, then auto-connects the main port.
+    """
+    if str(fgs.SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(fgs.SCRIPT_DIR))
+    import froggy_qr as fqr
+
     print("+--------------------------------------------+")
-    print("|   PIXEL 11 PRO LOCAL WIRELESS ADB SETUP    |")
+    print("|   AUTOMATED PIXEL WIRELESS ADB PAIRING     |")
     print("+--------------------------------------------+")
 
-    adb_bin = shutil.which("adb")
-    if not adb_bin:
+    if not shutil.which("adb"):
         if auto_install:
             AdbController.ensure_adb_installed(auto_install=True)
         else:
-            ans = input("adb not installed. Install via apt now? [Y/n]: ").strip().lower()
+            ans = input("adb not installed. Install via apt? [Y/n]: ").strip().lower()
             if ans in ("", "y", "yes"):
                 AdbController.ensure_adb_installed(auto_install=True)
             else:
-                print("Install later with: sudo apt update && sudo apt install -y adb")
                 return 1
 
-    ctrl = AdbController()
-    existing = ctrl.list_devices()
-    if existing:
-        print(f"Already connected: {existing[0]}")
-        save_adb_config({"last_serial": existing[0]})
+    _ensure_adb_server_ready(restart=False)
+    cand_ips = detect_candidate_host_ips(extra_host=host_hint)
+
+    # Step 0: Already paired? Auto-discover dynamic connect port and connect right now!
+    print("Checking if already paired & scanning ports...")
+    connected = auto_discover_and_connect(cand_ips)
+    if connected:
+        print(f"Connected automatically -> {connected}")
         print("Ready! Run: froggy autopilot --pattern concentric")
         return 0
 
-    gw = detect_default_gateway_ip()
-    cfg = load_adb_config()
-    saved_ip = cfg.get("last_ip") or gw or ""
+    # Snapshot baseline open ports on candidate IPs (detects active Wireless Debugging connect port!)
+    baseline: Dict[str, set[int]] = {}
+    reachable_ips: List[str] = []
+    for ip in cand_ips:
+        ports = scan_open_tcp_ports(ip)
+        baseline[ip] = set(ports)
+        if ports:
+            reachable_ips.append(ip)
 
-    print("\n1-Time Setup (Split Screen on Pixel 11 Pro):")
-    print(" 1) Open Recents -> Split Screen:")
-    print("    Top: Settings > Developer options >")
-    print("         Wireless debugging (toggle ON)")
-    print("    Bottom: this Terminal window")
+    if not reachable_ips and not host_hint:
+        print("\nTip: Toggle Wireless debugging ON first.")
+        print("No open ADB port seen on VM gateway directly.")
+        print("Look at Settings > Wireless debugging for")
+        print("just the IP (e.g. 192.168.1.42, NO port).")
+        wifi_ip = input("Phone Wi-Fi IP (Enter to watch mDNS/gw): ").strip()
+        if wifi_ip:
+            wifi_ip = wifi_ip.split(":")[0].strip()
+            ports = scan_open_tcp_ports(wifi_ip)
+            baseline[wifi_ip] = set(ports)
+            if wifi_ip not in cand_ips:
+                cand_ips.insert(0, wifi_ip)
+            if ports:
+                reachable_ips.append(wifi_ip)
+                print(f"Found live Wireless Debugging on {wifi_ip}!")
+            save_adb_config({**load_adb_config(), "last_ip": wifi_ip})
+
+    watch_ips = reachable_ips if reachable_ips else cand_ips
+    if watch_ips:
+        print(f"Watching host IP(s): {', '.join(watch_ips)}")
+
+    # Choose mode if neither --qr nor --code-mode was explicitly requested
+    if qr_token is None and not code_mode:
+        print("\nChoose automated pairing method:")
+        print(" [1] Camera QR Auto-Pair (ZERO typing!)")
+        print(" [2] 6-Digit Code (auto-finds IP & ports)")
+        pick = input("Select [1/2, default 1]: ").strip()
+        if pick == "2":
+            code_mode = True
+        else:
+            qr_token = "AUTO"
+
+    if not code_mode:
+        token = fqr.generate_pairing_token(10) if (not qr_token or qr_token == "AUTO") else qr_token
+        payload = fqr.build_adb_qr_payload(token=token)
+        print("\n" + fqr.render_qr_ansi(payload, border=2))
+        print(f"QR Token: {token}")
+        if Path("/mnt/shared").is_dir() and os.access("/mnt/shared", os.W_OK):
+            qr_out = Path("/mnt/shared/froggy-adb-qr.png")
+            qr_out.write_bytes(fqr.render_qr_png(payload, scale=10, border=4))
+            print(f"Saved QR PNG -> {qr_out}")
+        print("\nNow switch FULL-SCREEN on your Pixel to:")
+        print("  Settings > Developer options >")
+        print("  Wireless debugging > Pair device with QR code")
+        print("Point camera at the QR code (PC screen/other).")
+        print(f"Auto-pairing in background (waiting {timeout_sec}s)...")
+
+        deadline = time.monotonic() + timeout_sec
+        tried_ports: set[Tuple[str, int]] = set()
+        while time.monotonic() < deadline:
+            # 1. Check mDNS pairing announcements
+            mdns = discover_mdns_adb_services(timeout_sec=0.45)
+            new_candidates: List[Tuple[str, int]] = [(ip, p) for ip, p, _n in mdns["pairing"]]
+
+            # 2. Diff newly opened ephemeral ports against baseline on watched IPs
+            for ip in watch_ips:
+                cur_ports = set(scan_open_tcp_ports(ip))
+                diff_ports = sorted(cur_ports - baseline.get(ip, set()))
+                for p in diff_ports:
+                    if (ip, p) not in new_candidates:
+                        new_candidates.append((ip, p))
+
+            for ip, pair_port in new_candidates:
+                if (ip, pair_port) in tried_ports:
+                    continue
+                tried_ports.add((ip, pair_port))
+                print(f"\nDetected pairing port {ip}:{pair_port} -> pairing...")
+                ok, out = robust_adb_pair(ip, pair_port, token)
+                print(out)
+                if ok:
+                    print("Paired! Auto-connecting to main ADB port...")
+                    time.sleep(0.8)
+                    serial = auto_discover_and_connect([ip] + [x for x in watch_ips if x != ip], extra_ports=baseline)
+                    if serial:
+                        print(f"\nAUTO-CONNECTED -> {serial}")
+                        print("Ready! Run: froggy autopilot --pattern concentric")
+                        return 0
+                    print("Paired cleanly, but Wireless Debugging connect port not seen yet.")
+                    return 0
+            time.sleep(0.5)
+
+        print("\nTimed out waiting for QR scan pairing port.")
+        print("Tip: Keep Wireless debugging ON and verify Wi-Fi IP with --host <IP>.")
+        return 1
+
+    # Single-Phone Auto-Port 6-Digit Mode (no IP or port typing!)
+    print("\nSingle-Phone Auto-Port Mode (Split Screen):")
+    print(" 1) Open Settings > Wireless debugging in")
+    print("    top half of Split Screen")
     print(" 2) Tap 'Pair device with pairing code'")
-    print("    (Skip pairing if already paired before)")
+    print(f"Watching for live pairing port ({timeout_sec}s)...")
 
-    pair_addr = input("\nPair IP:PORT (or Enter to skip pair): ").strip()
-    host_ip = saved_ip
-    if pair_addr:
-        if ":" not in pair_addr and host_ip:
-            pair_addr = f"{host_ip}:{pair_addr}"
-        if ":" in pair_addr:
-            host_ip = pair_addr.rsplit(":", 1)[0]
-        code = input("6-digit Pairing Code: ").strip()
-        proc = subprocess.run(
-            ["adb", "pair", pair_addr, code],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        print((proc.stdout + proc.stderr).strip())
-        if proc.returncode != 0:
-            print("Pairing failed. Check code/port and try again.")
+    found_pair: Optional[Tuple[str, int]] = None
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        mdns = discover_mdns_adb_services(timeout_sec=0.45)
+        if mdns["pairing"]:
+            found_pair = (mdns["pairing"][0][0], mdns["pairing"][0][1])
+            break
+        for ip in watch_ips:
+            cur_ports = set(scan_open_tcp_ports(ip))
+            diff_ports = sorted(cur_ports - baseline.get(ip, set()))
+            if diff_ports:
+                found_pair = (ip, diff_ports[0])
+                break
+        if found_pair:
+            break
+        time.sleep(0.5)
+
+    if not found_pair:
+        print("Could not auto-detect pairing port.")
+        raw_addr = input("Fallback Pair IP:PORT: ").strip()
+        if ":" not in raw_addr:
+            print("Aborted.")
             return 1
+        ip_s, p_s = raw_addr.rsplit(":", 1)
+        found_pair = (ip_s.strip(), int(p_s.strip()))
+    else:
+        print(f"\nAuto-detected pairing port: {found_pair[0]}:{found_pair[1]}!")
 
-    print("\nNow look at main Wireless debugging screen")
-    print("for 'IP address & Port' (NOT pairing port):")
-    hint = f" [{host_ip}:PORT or just PORT]" if host_ip else " [IP:PORT]"
-    conn_raw = input(f"Connect{hint}: ").strip()
-    if not conn_raw:
+    code = input("Enter ONLY the 6-digit Pairing Code: ").strip()
+    if not code:
         print("Aborted.")
         return 1
-    if ":" not in conn_raw and host_ip:
-        conn_addr = f"{host_ip}:{conn_raw}"
-    else:
-        conn_addr = conn_raw
-    if ":" in conn_addr:
-        host_ip = conn_addr.rsplit(":", 1)[0]
 
-    proc = subprocess.run(["adb", "connect", conn_addr], capture_output=True, text=True, check=False)
-    print((proc.stdout + proc.stderr).strip())
-    devs = ctrl.list_devices()
-    if conn_addr in devs or devs:
-        serial = conn_addr if conn_addr in devs else devs[0]
-        save_adb_config({"last_serial": serial, "last_ip": host_ip})
-        print(f"\nConnected to Pixel! ({serial})")
-        print("Next: run 'froggy autopilot' to auto-open")
-        print("Froggy's World and place owned items!")
+    # Try detected IP first, then fallback candidate IPs on same port
+    pair_ok = False
+    pair_ip = found_pair[0]
+    for try_ip in [found_pair[0]] + [x for x in watch_ips if x != found_pair[0]]:
+        ok, out = robust_adb_pair(try_ip, found_pair[1], code)
+        print(f"[{try_ip}:{found_pair[1]}] {out}")
+        if ok:
+            pair_ok = True
+            pair_ip = try_ip
+            break
+
+    if not pair_ok:
+        print("Pairing failed. Ensure the popup stayed open while entering the 6 digits.")
+        return 1
+
+    print("\nPaired! Auto-discovering main connect port...")
+    time.sleep(0.8)
+    serial = auto_discover_and_connect([pair_ip] + [x for x in watch_ips if x != pair_ip], extra_ports=baseline)
+    if serial:
+        print(f"\nAUTO-CONNECTED -> {serial}")
+        print("Ready! Run: froggy autopilot --pattern concentric")
         return 0
-    print("Could not verify ADB connection. Ensure Wireless Debugging is ON.")
-    return 1
+    print("Paired cleanly! Toggle Wireless Debugging ON and run: froggy autopilot")
+    return 0
+
+
+def interactive_wireless_setup(
+    auto_install: bool = True,
+    qr_token: Optional[str] = None,
+    host_hint: Optional[str] = None,
+    code_mode: bool = False,
+) -> int:
+    return auto_pair_workflow(
+        qr_token=qr_token,
+        host_hint=host_hint,
+        code_mode=code_mode,
+        auto_install=auto_install,
+    )
 
 
 # ---------------------------------------------------------------------------

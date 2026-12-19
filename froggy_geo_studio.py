@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG_PATH = SCRIPT_DIR / "catalog.default.json"
@@ -2867,7 +2867,31 @@ def cmd_adb_setup(args: argparse.Namespace) -> int:
         sys.path.insert(0, str(SCRIPT_DIR))
     import froggy_autopilot as fap
 
-    return fap.interactive_wireless_setup(auto_install=bool(args.auto_install))
+    return fap.auto_pair_workflow(
+        qr_token=args.qr,
+        host_hint=args.host,
+        code_mode=bool(args.code_mode),
+        auto_install=not bool(args.no_auto_install),
+        timeout_sec=int(args.timeout),
+    )
+
+
+def cmd_qr(args: argparse.Namespace) -> int:
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import froggy_qr as fqr
+
+    token = args.token or fqr.generate_pairing_token(10)
+    payload = fqr.build_adb_qr_payload(token=token, service=args.service)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(fqr.render_qr_png(payload, scale=args.scale, border=4))
+        print(f"Wrote scannable ADB pairing QR PNG -> {out_p}")
+    print(fqr.render_qr_ansi(payload, border=2))
+    print(f"Payload : {payload}")
+    print(f"On Pixel: froggy autopilot --qr {token} --pattern concentric")
+    return 0
 
 
 def cmd_autopilot(args: argparse.Namespace) -> int:
@@ -2875,8 +2899,18 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         sys.path.insert(0, str(SCRIPT_DIR))
     import froggy_autopilot as fap
 
+    if args.qr is not None:
+        rc = fap.auto_pair_workflow(
+            qr_token=args.qr,
+            host_hint=args.host,
+            code_mode=False,
+            auto_install=True,
+        )
+        if rc != 0:
+            return rc
+
     catalog = Catalog.load(Path(args.catalog))
-    adb = fap.AdbController(serial=args.serial)
+    adb = fap.AdbController(serial=args.serial, host_hint=args.host)
     res = fap.run_autopilot(
         adb=adb,
         catalog=catalog,
@@ -2962,15 +2996,15 @@ def cmd_interactive_menu(catalog_path: str) -> int:
             ns = argparse.Namespace(
                 catalog=catalog_path, pattern=pattern_names[p_idx], mode=mode,
                 count=cnt, items=None, symmetry=6, plane="island", drawer_pages=3,
-                countdown=3, serial=None, skip_launch=False, dry_run=dry, step=False,
-                export_json=None, no_color=False,
+                countdown=3, serial=None, host=None, qr=None, skip_launch=False,
+                dry_run=dry, step=False, export_json=None, no_color=False,
             )
             try:
                 cmd_autopilot(ns)
             except Exception as exc:  # noqa: BLE001
                 print(f"\nerror: {exc}")
         elif choice == "2":
-            ns = argparse.Namespace(auto_install=False)
+            ns = argparse.Namespace(qr=None, host=None, code_mode=False, no_auto_install=False, timeout=90)
             try:
                 cmd_adb_setup(ns)
             except Exception as exc:  # noqa: BLE001
@@ -3087,9 +3121,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_studio.add_argument("--resolution", default=None)
     p_studio.set_defaults(func=cmd_studio)
 
-    p_setup = sub.add_parser("adb-setup", help="1-time Split-Screen Wireless Debugging pairing for Pixel 11 Pro.")
-    p_setup.add_argument("--auto-install", action="store_true", help="Automatically install adb via apt if missing.")
+    p_setup = sub.add_parser("adb-setup", help="Automated Wireless ADB pairing (Camera QR or Auto-Port 6-digit mode).")
+    p_setup.add_argument("--qr", nargs="?", const="AUTO", default=None, help="Zero-typing Camera QR auto-pair (optionally pass matching TOKEN).")
+    p_setup.add_argument("--host", default=None, help="Optional phone Wi-Fi IP (no port needed; ports are auto-discovered).")
+    p_setup.add_argument("--code-mode", action="store_true", help="Single-phone Split-Screen mode (auto-detects IP & ports, enter only 6 digits).")
+    p_setup.add_argument("--no-auto-install", action="store_true", help="Prompt before installing adb via apt.")
+    p_setup.add_argument("--timeout", type=int, default=90, help="Seconds to watch for live pairing port.")
     p_setup.set_defaults(func=cmd_adb_setup)
+
+    p_qr = sub.add_parser("qr", help="Display/export an Android Wireless Debugging pairing QR code.")
+    p_qr.add_argument("--token", default=None, help="Pairing password token (random if omitted).")
+    p_qr.add_argument("--service", default="studio-froggy")
+    p_qr.add_argument("--scale", type=int, default=10)
+    p_qr.add_argument("--out", default=None, help="Save high-contrast QR PNG to path.")
+    p_qr.set_defaults(func=cmd_qr)
 
     p_auto = sub.add_parser("autopilot", help="Auto-open Froggy's World, scan owned items, and place geometric patterns live via ADB.")
     p_auto.add_argument("--pattern", default="concentric", choices=list(PATTERN_INFO.keys()))
@@ -3101,6 +3146,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--drawer-pages", type=int, default=3, help="Max bottom inventory tray pages to swipe through.")
     p_auto.add_argument("--countdown", type=int, default=3, help="Seconds to wait before first touch.")
     p_auto.add_argument("--serial", default=None, help="Explicit ADB target serial (IP:PORT).")
+    p_auto.add_argument("--host", default=None, help="Optional phone Wi-Fi IP (dynamic ports auto-discovered).")
+    p_auto.add_argument("--qr", nargs="?", const="AUTO", default=None, help="Auto-pair via Camera QR first if not connected yet.")
     p_auto.add_argument("--skip-launch", action="store_true", help="Use if Froggy's World is already open on screen.")
     p_auto.add_argument("--dry-run", action="store_true", help="Launch & vision-scan owned items without moving anything.")
     p_auto.add_argument("--step", action="store_true", help="Prompt before every live drag.")
