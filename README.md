@@ -23,12 +23,12 @@ Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place d
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install `froggy-geo-studio` (`v1.0.1`)
+### 2. Install `froggy-geo-studio` (`v1.1.0`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.0.1.tar.gz
-tar -xzf froggy-geo-studio-v1.0.1.tar.gz
+curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.1.0.tar.gz
+tar -xzf froggy-geo-studio-v1.1.0.tar.gz
 cd froggy-geo-studio
 ./install.sh
 ```
@@ -38,11 +38,40 @@ cd froggy-geo-studio
 - Persists `$HOME/.local/bin` into `~/.bashrc` / `~/.profile` idempotently and creates local `./froggy` symlinks.
 - Exports the offline HTML5 Touch Studio straight to `/mnt/shared/froggy-geo-studio.html` if shared Downloads storage is enabled.
 
-### 3. Run the Interactive Phone Menu or Web Touch Studio
-Just type `froggy` (zero arguments) for the numbered 50-column phone menu, or launch the Mobile Web Touch Studio directly:
+---
+
+## Live Autopilot: Auto-Open *Froggy's World* & Place Owned Items on Pixel 11 Pro
+
+Because `droid@debian` runs inside an isolated Android Virtualization Framework (AVF) VM, you pair Android's built-in **Wireless Debugging (`adb`)** back to your own Pixel **once** (no PC required). After that, `froggy autopilot` runs in the background VM while *Froggy's World* is full-screen on your phone:
+
+### Step A — 1-Time Split-Screen Wireless ADB Pairing
+```bash
+froggy adb-setup
+```
+1. Open **Split Screen** on your Pixel 11 Pro with **Settings → Developer options → Wireless debugging** on top and **Terminal** on the bottom.
+2. Tap **Pair device with pairing code**, enter the `IP:PORT` and 6-digit code in `froggy adb-setup`, then enter the main **Wireless debugging** connect port.
+
+### Step B — Auto-Open *Froggy's World* & Arrange Owned Items Live
+```bash
+# Preview first (launches Google Weather -> Froggy's World, opens grid, scans owned items, NO drags):
+froggy autopilot --pattern concentric --dry-run
+
+# Live auto-open + scan + seed-safe placement of owned island & drawer items:
+froggy autopilot --pattern phyllotaxis
+froggy autopilot --pattern heart --mode drawer --count 14
+froggy autopilot --pattern star-rose --symmetry 6 --skip-launch
+```
+
+**Built-in Live Safety Guardrails:**
+- **Instant Emergency Stop:** Before every drag, `froggy autopilot` verifies the foreground Android app is still Google Search / Chrome (*Froggy's World*). Simply **swipe Home** or switch back to **Terminal** to halt touch injection immediately.
+- **0 Seeds Reverted:** Grown plants detected on the island are moved strictly island-to-island via temporary nursery parking slots — never dragged back into the bottom inventory drawer.
+- **Stash Avoidance:** Every drag trajectory clears Stash's buffered recycling zone via tangent-arc waypoints.
+
+### 3. Interactive Phone Menu or Web Touch Studio
+Just type `froggy` (zero arguments) for the numbered 50-column phone menu (with Live Autopilot right at `[1]` and Wireless ADB Setup at `[2]`), or launch the Mobile Web Touch Studio directly:
 
 ```bash
-froggy          # interactive numbered phone menu [1-5]
+froggy          # interactive numbered phone menu [1-6]
 froggy studio   # starts Touch Studio on 0.0.0.0:8765
 ```
 

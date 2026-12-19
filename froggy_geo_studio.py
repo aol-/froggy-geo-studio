@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG_PATH = SCRIPT_DIR / "catalog.default.json"
@@ -2862,23 +2862,67 @@ def cmd_adb_capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_adb_setup(args: argparse.Namespace) -> int:
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import froggy_autopilot as fap
+
+    return fap.interactive_wireless_setup(auto_install=bool(args.auto_install))
+
+
+def cmd_autopilot(args: argparse.Namespace) -> int:
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import froggy_autopilot as fap
+
+    catalog = Catalog.load(Path(args.catalog))
+    adb = fap.AdbController(serial=args.serial)
+    res = fap.run_autopilot(
+        adb=adb,
+        catalog=catalog,
+        pattern=args.pattern,
+        mode=args.mode,
+        count=args.count,
+        items_spec=args.items,
+        symmetry=args.symmetry,
+        plane=args.plane,
+        drawer_pages=args.drawer_pages,
+        countdown=args.countdown,
+        skip_launch=bool(args.skip_launch),
+        dry_run=bool(args.dry_run),
+        step_confirm=bool(args.step),
+    )
+    if args.dry_run:
+        print("\nDry-run preview (no touches executed on screen):")
+        _print_plan_summary(res["plan"], no_color=args.no_color)
+    else:
+        status = f"ABORTED ({res.get('abort_reason')})" if res.get("aborted") else "COMPLETE"
+        print(f"\nAutopilot {status}: executed {res['executed_moves']} live seed-safe moves.")
+    if args.export_json:
+        p = Path(args.export_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(res["plan"], indent=2), encoding="utf-8")
+        print(f"Saved live plan JSON -> {p}")
+    return 0
+
+
 def cmd_env(_args: argparse.Namespace) -> int:
     print(json.dumps(detect_environment(), indent=2))
     return 0
 
 
 def _print_quick_card() -> None:
-    print(f"+--------------------------------------------+")
+    print("+--------------------------------------------+")
     print(f"|   FROGGY GEO STUDIO v{__version__:<6} (Pixel 11 Pro)  |")
-    print(f"+--------------------------------------------+")
+    print("+--------------------------------------------+")
     print("Quick commands (alias: 'froggy'):")
-    print("  froggy studio   Start Mobile Touch Studio")
-    print("  froggy demo     28-item geometric map demo")
+    print("  froggy adb-setup Pair Pixel Wireless ADB")
+    print("  froggy autopilot Auto-open & place items!")
+    print("  froggy studio    Mobile Touch Studio :8765")
+    print("  froggy demo      28-item geometric demo")
     print("  froggy plan --items 'Lamp Post:6,Rose:12'")
     print("  froggy shop --items 'Moonflower:8'")
-    print("  froggy catalog  Browse 64 ornamentals")
-    print("  froggy patterns List 7 geometric patterns")
-    print("  froggy --help   Full CLI options")
+    print("  froggy --help    Full CLI options")
 
 
 def cmd_interactive_menu(catalog_path: str) -> int:
@@ -2888,14 +2932,15 @@ def cmd_interactive_menu(catalog_path: str) -> int:
         print("+--------------------------------------------+")
         print(f"|   FROGGY GEO STUDIO v{__version__:<6} // PHONE MENU   |")
         print("+--------------------------------------------+")
-        print(" [1] Start Mobile Touch Studio (port 8765)")
-        print(" [2] Run 28-Item Geometric Demo")
-        print(" [3] Optimize My Ornamentals (guided)")
-        print(" [4] Weather-Token Daily Shop Planner")
-        print(" [5] Browse 64-Item Catalog")
+        print(" [1] Auto-Open & Place in Froggy's World!")
+        print(" [2] Setup Local Wireless ADB (1-time pair)")
+        print(" [3] Start Mobile Touch Studio (port 8765)")
+        print(" [4] Run 28-Item Geometric Demo")
+        print(" [5] Optimize Ornamentals List (template)")
+        print(" [6] Weather-Token Daily Shop Planner")
         print(" [q] Quit")
         try:
-            choice = input("\nSelect [1-5/q]: ").strip().lower()
+            choice = input("\nSelect [1-6/q]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print("")
             return 0
@@ -2903,13 +2948,41 @@ def cmd_interactive_menu(catalog_path: str) -> int:
         if choice in ("q", "quit", "exit", ""):
             return 0
         if choice == "1":
+            print("\nPatterns:")
+            for idx, pname in enumerate(pattern_names, start=1):
+                print(f"  [{idx}] {pname}")
+            pick = input("Pattern [1-7, default 1]: ").strip()
+            p_idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(pattern_names) else 0
+            print("Mode: [1] Auto (island+drawer) [2] Drawer only [3] Island only")
+            m_pick = input("Mode [1-3, default 1]: ").strip()
+            mode = {"2": "drawer", "3": "island"}.get(m_pick, "auto")
+            cnt_raw = input("Target item count (Enter=auto detect): ").strip()
+            cnt = int(cnt_raw) if cnt_raw.isdigit() and int(cnt_raw) > 0 else None
+            dry = input("Dry-run scan only first? [y/N]: ").strip().lower() == "y"
+            ns = argparse.Namespace(
+                catalog=catalog_path, pattern=pattern_names[p_idx], mode=mode,
+                count=cnt, items=None, symmetry=6, plane="island", drawer_pages=3,
+                countdown=3, serial=None, skip_launch=False, dry_run=dry, step=False,
+                export_json=None, no_color=False,
+            )
+            try:
+                cmd_autopilot(ns)
+            except Exception as exc:  # noqa: BLE001
+                print(f"\nerror: {exc}")
+        elif choice == "2":
+            ns = argparse.Namespace(auto_install=False)
+            try:
+                cmd_adb_setup(ns)
+            except Exception as exc:  # noqa: BLE001
+                print(f"\nerror: {exc}")
+        elif choice == "3":
             ns = argparse.Namespace(
                 catalog=catalog_path, port=8765, bind="0.0.0.0", out=None,
                 export_only=False, plan=None, items=None, pattern="concentric",
                 symmetry=6, device="pixel-11-pro", resolution=None,
             )
             cmd_studio(ns)
-        elif choice == "2":
+        elif choice == "4":
             print("\nPatterns:")
             for idx, pname in enumerate(pattern_names, start=1):
                 print(f"  [{idx}] {pname}")
@@ -2921,7 +2994,7 @@ def cmd_interactive_menu(catalog_path: str) -> int:
                 export_html=None, export_svg=None, export_json=None, no_color=False,
             )
             cmd_demo(ns)
-        elif choice == "3":
+        elif choice == "5":
             spec = input("\nItems (e.g. Lamp Post:6,Moonflower:12): ").strip()
             if not spec:
                 continue
@@ -2937,21 +3010,15 @@ def cmd_interactive_menu(catalog_path: str) -> int:
                 export_html=None, export_svg=None, export_json=None, no_color=False,
             )
             cmd_plan(ns)
-        elif choice == "4":
+        elif choice == "6":
             want = input("\nDesired items (e.g. Moonflower:8,Lamp Post:4): ").strip()
             if not want:
                 continue
             have = input("Owned items (optional, Enter to skip): ").strip()
             ns = argparse.Namespace(catalog=catalog_path, items=want, have=have, json=False)
             cmd_shop(ns)
-        elif choice == "5":
-            q = input("\nSearch or pool (day/night/rain/snow or Enter=all): ").strip().lower()
-            pool = q if q in ("day", "night", "rain", "snow", "sparkle") else None
-            search = None if pool or not q else q
-            ns = argparse.Namespace(catalog=catalog_path, pool=pool, category=None, search=search)
-            cmd_catalog(ns)
         else:
-            print("Invalid choice. Enter 1-5 or q.")
+            print("Invalid choice. Enter 1-6 or q.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3019,6 +3086,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_studio.add_argument("--device", default="pixel-11-pro")
     p_studio.add_argument("--resolution", default=None)
     p_studio.set_defaults(func=cmd_studio)
+
+    p_setup = sub.add_parser("adb-setup", help="1-time Split-Screen Wireless Debugging pairing for Pixel 11 Pro.")
+    p_setup.add_argument("--auto-install", action="store_true", help="Automatically install adb via apt if missing.")
+    p_setup.set_defaults(func=cmd_adb_setup)
+
+    p_auto = sub.add_parser("autopilot", help="Auto-open Froggy's World, scan owned items, and place geometric patterns live via ADB.")
+    p_auto.add_argument("--pattern", default="concentric", choices=list(PATTERN_INFO.keys()))
+    p_auto.add_argument("--mode", default="auto", choices=["auto", "drawer", "island"], help="auto=island+drawer, drawer=pull owned from bag, island=rearrange placed items.")
+    p_auto.add_argument("--count", type=int, default=None, help="Target number of owned items to arrange (defaults to detected count).")
+    p_auto.add_argument("--items", default=None, help="Optional owned item hint shorthand (e.g. 'Lamp Post:6,Moonflower:10').")
+    p_auto.add_argument("--symmetry", type=int, default=6)
+    p_auto.add_argument("--plane", default="island", choices=["island", "screen"])
+    p_auto.add_argument("--drawer-pages", type=int, default=3, help="Max bottom inventory tray pages to swipe through.")
+    p_auto.add_argument("--countdown", type=int, default=3, help="Seconds to wait before first touch.")
+    p_auto.add_argument("--serial", default=None, help="Explicit ADB target serial (IP:PORT).")
+    p_auto.add_argument("--skip-launch", action="store_true", help="Use if Froggy's World is already open on screen.")
+    p_auto.add_argument("--dry-run", action="store_true", help="Launch & vision-scan owned items without moving anything.")
+    p_auto.add_argument("--step", action="store_true", help="Prompt before every live drag.")
+    p_auto.add_argument("--export-json", default=None, help="Save live scanned plan JSON.")
+    p_auto.add_argument("--no-color", action="store_true")
+    p_auto.set_defaults(func=cmd_autopilot)
 
     p_adb = sub.add_parser("adb-script", help="Generate or run safe Wireless ADB hold-dwell-glide touch choreography.")
     p_adb.add_argument("--plan", required=True, help="Path to exported plan JSON.")

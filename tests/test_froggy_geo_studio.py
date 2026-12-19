@@ -352,5 +352,200 @@ class TestShopPlannerAndCLI(unittest.TestCase):
             self.assertEqual(bashrc.count('$HOME/.local/bin'), 1)
 
 
+class TestPurePngVisionAndAutopilot(unittest.TestCase):
+    def setUp(self) -> None:
+        import froggy_autopilot as fap
+
+        self.fap = fap
+        self.catalog = fgs.Catalog.load()
+
+    def _build_synthetic_froggy_frame(self, w: int = 336, h: int = 748) -> tuple[bytes, fgs.IslandProfile]:
+        """
+        Builds a synthetic Froggy's World screenshot (aspect-matched to Pixel 11 Pro)
+        containing:
+          - Green island turf
+          - Bright red Mushroom House cap at (-0.18, -0.18)
+          - 4 vibrant already-placed ornamentals on the island
+          - Open bottom inventory drawer (y >= bottom_drawer_y) with 3 occupied item cards
+            (slots 0, 1, 3) and 2 empty flat cards (slots 2, 4)
+        """
+        prof = fgs.build_device_profile(resolution=f"{w}x{h}")
+        rgba = bytearray(w * h * 4)
+
+        def set_px(x: int, y: int, r: int, g: int, b: int) -> None:
+            if 0 <= x < w and 0 <= y < h:
+                off = (y * w + x) * 4
+                rgba[off] = r
+                rgba[off + 1] = g
+                rgba[off + 2] = b
+                rgba[off + 3] = 255
+
+        # Fill sky background & green island interior
+        for y in range(h):
+            for x in range(w):
+                if y >= int(prof.bottom_drawer_y):
+                    # Uniform beige bottom inventory tray background
+                    set_px(x, y, 224, 214, 195)
+                else:
+                    u, v = prof.screen_to_island(x, y)
+                    if prof.superellipse_norm(u, v) <= prof.island_radius:
+                        set_px(x, y, 76, 152, 84)
+                    else:
+                        set_px(x, y, 130, 196, 235)
+
+        def draw_disc(cx: float, cy: float, rad: int, rgb: tuple[int, int, int]) -> None:
+            ix, iy = int(round(cx)), int(round(cy))
+            for dy in range(-rad, rad + 1):
+                for dx in range(-rad, rad + 1):
+                    if dx * dx + dy * dy <= rad * rad:
+                        set_px(ix + dx, iy + dy, *rgb)
+
+        # Red-capped Mushroom House at (-0.18, -0.18)
+        hx, hy = prof.island_to_screen(-0.18, -0.18)
+        draw_disc(hx, hy, 12, (228, 42, 46))
+
+        # 4 distinct colorful already-placed ornamentals on the island
+        placed_specs = [
+            (-0.42, 0.35, (245, 210, 45)),   # gold Sunflower
+            (0.22, 0.40, (190, 95, 240)),    # violet Glowing Lily
+            (0.30, -0.45, (60, 225, 240)),   # cyan Crystal Prism
+            (-0.15, 0.58, (245, 245, 245)),  # ivory Moonflower
+        ]
+        for u, v, rgb in placed_specs:
+            px, py = prof.island_to_screen(u, v)
+            draw_disc(px, py, 7, rgb)
+
+        # Draw 3 occupied colorful item icons in bottom inventory drawer slots 0, 1, 3 (out of 5)
+        drawer_top = int(prof.bottom_drawer_y)
+        drawer_h = h - drawer_top
+        tray_x1 = int(w * 0.08)
+        tray_x2 = int(w * 0.92)
+        cell_w = (tray_x2 - tray_x1) // 5
+        card_cy = drawer_top + int(drawer_h * 0.45)
+        for slot_idx, rgb in ((0, (235, 165, 35)), (1, (165, 75, 235)), (3, (220, 55, 70))):
+            card_cx = tray_x1 + slot_idx * cell_w + cell_w // 2
+            draw_disc(card_cx, card_cy, 11, rgb)
+
+        png_bytes = self.fap.encode_png_rgba(w, h, bytes(rgba), filter_type=4)
+        return (png_bytes, prof)
+
+    def test_pure_png_all_five_filter_modes_roundtrip(self) -> None:
+        w, h = 23, 17
+        raw = bytearray()
+        for y in range(h):
+            for x in range(w):
+                raw.extend([(x * 11 + y * 7) & 0xFF, (x * 5 + y * 13) & 0xFF, (x * 19 + y * 3) & 0xFF, 255])
+        for ftype in range(5):
+            encoded = self.fap.encode_png_rgba(w, h, bytes(raw), filter_type=ftype)
+            decoded = self.fap.decode_png_rgba(encoded, downsample=1)
+            self.assertEqual(decoded.width, w)
+            self.assertEqual(decoded.height, h)
+            for y in range(h):
+                for x in range(w):
+                    off = (y * w + x) * 4
+                    self.assertEqual(decoded.get_rgb_ds(x, y), (raw[off], raw[off + 1], raw[off + 2]))
+
+    def test_vision_scanner_house_island_blobs_and_drawer_slots(self) -> None:
+        png_bytes, prof = self._build_synthetic_froggy_frame()
+        img = self.fap.decode_png_rgba(png_bytes, downsample=1)
+
+        house_uv = self.fap.FroggyVisionScanner.detect_mushroom_house(img, prof)
+        self.assertIsNotNone(house_uv)
+        self.assertAlmostEqual(house_uv[0], -0.18, delta=0.06)
+        self.assertAlmostEqual(house_uv[1], -0.18, delta=0.06)
+
+        blobs = self.fap.FroggyVisionScanner.detect_placed_island_blobs(img, prof)
+        self.assertEqual(len(blobs), 4)
+
+        slots = self.fap.FroggyVisionScanner.detect_drawer_slots(img, prof, num_cols=5)
+        self.assertEqual([s.slot_idx for s in slots], [0, 1, 3])
+
+    def test_weather_play_button_xml_and_visual_detection(self) -> None:
+        sample_xml = (
+            '<hierarchy rotation="0">'
+            '<node text="Weather" content-desc="Local weather" clickable="false" bounds="[40,300][1300,900]">'
+            '<node text="" content-desc="Play Froggy\'s World" clickable="true" bounds="[1120,340][1240,460]" />'
+            '</node></hierarchy>'
+        )
+        hit = self.fap.FroggyVisionScanner.find_weather_play_button(sample_xml, None, width=1344, height=2992)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit[0], 1180.0)
+        self.assertAlmostEqual(hit[1], 400.0)
+
+    def test_autopilot_live_flow_and_foreground_emergency_stop(self) -> None:
+        png_bytes, _prof = self._build_synthetic_froggy_frame()
+
+        class MockAdb(self.fap.AdbController):
+            def __init__(self, abort_after_glides: int = 999):
+                super().__init__(serial="mock-pixel:5555")
+                self.actions: list[tuple] = []
+                self.glides = 0
+                self.abort_after_glides = abort_after_glides
+
+            def ensure_connected(self) -> str:
+                return "mock-pixel:5555"
+
+            def get_screen_size(self) -> tuple[int, int]:
+                return (336, 748)
+
+            def get_foreground_package(self) -> str:
+                if self.glides >= self.abort_after_glides:
+                    return "com.google.android.apps.nexuslauncher"
+                return "com.google.android.googlequicksearchbox"
+
+            def launch_google_weather(self) -> None:
+                self.actions.append(("launch_weather",))
+
+            def uiautomator_xml(self) -> str:
+                return (
+                    '<hierarchy><node content-desc="Play Froggy\'s World" '
+                    'clickable="true" bounds="[260,120][310,170]" /></hierarchy>'
+                )
+
+            def screencap_png(self) -> bytes:
+                return png_bytes
+
+            def tap(self, x: float, y: float) -> None:
+                self.actions.append(("tap", round(x), round(y)))
+
+            def swipe(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 420) -> None:
+                self.actions.append(("swipe", round(x1), round(y1), round(x2), round(y2)))
+
+            def hold_and_glide(self, waypoints_px, dwell_ms: int = 220, step_ms: int = 35, steps_per_seg: int = 6) -> None:
+                self.glides += 1
+                self.actions.append(("glide", len(waypoints_px)))
+
+        # 1. Complete run: auto-opens Froggy's World, scans 4 island + 3 drawer = 7 owned items, executes all moves
+        mock_ok = MockAdb()
+        res = self.fap.run_autopilot(
+            adb=mock_ok,
+            catalog=self.catalog,
+            pattern="concentric",
+            mode="auto",
+            countdown=0,
+            settle_sec=0.0,
+        )
+        self.assertFalse(res["aborted"])
+        self.assertEqual(res["detected_island"], 4)
+        self.assertEqual(res["detected_drawer"], 3)
+        self.assertGreaterEqual(res["executed_moves"], 7)
+        self.assertEqual(mock_ok.actions[0], ("launch_weather",))
+        self.assertEqual(mock_ok.actions[1], ("tap", 285, 145))  # Tapped Weather Play button!
+
+        # 2. Emergency stop: user swipes Home after 2 glides -> autopilot halts immediately!
+        mock_stop = MockAdb(abort_after_glides=2)
+        res_stop = self.fap.run_autopilot(
+            adb=mock_stop,
+            catalog=self.catalog,
+            pattern="concentric",
+            mode="auto",
+            countdown=0,
+            settle_sec=0.0,
+        )
+        self.assertTrue(res_stop["aborted"])
+        self.assertEqual(res_stop["executed_moves"], 2)
+        self.assertIn("nexuslauncher", res_stop["abort_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()
