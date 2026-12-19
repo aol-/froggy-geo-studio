@@ -33,13 +33,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 
@@ -2497,28 +2498,350 @@ def export_studio_html(
     return out_path
 
 
-def serve_studio(html_path: Path, bind: str = "0.0.0.0", port: int = 8765) -> None:
+def create_studio_server(
+    html_path: Path,
+    catalog_path: Path = DEFAULT_CATALOG_PATH,
+    bind: str = "0.0.0.0",
+    port: int = 8765,
+) -> http.server.ThreadingHTTPServer:
+    """
+    Creates the full-stack Touch Studio ThreadingHTTPServer providing both the
+    mobile UI and live JSON API endpoints for 1-tap ADB pairing & autopilot.
+    """
     html_bytes = html_path.read_bytes()
+    lock = threading.Lock()
+    state: Dict[str, Any] = {
+        "running": False,
+        "logs": [],
+        "last_result": None,
+        "last_error": "",
+    }
+
+    def _log(msg: str) -> None:
+        with lock:
+            state["logs"].append(msg)
+            if len(state["logs"]) > 60:
+                state["logs"] = state["logs"][-60:]
+
+    def _import_autopilot():
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import froggy_autopilot as fap
+
+        return fap
 
     class StudioHandler(http.server.BaseHTTPRequestHandler):
+        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=True).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            body = self.rfile.read(min(length, 1024 * 1024))
+            try:
+                return json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return {}
+
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/", "/index.html", "/froggy-geo-studio.html"):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html", "/froggy-geo-studio.html"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html_bytes)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(html_bytes)
-            else:
-                self.send_response(404)
-                self.end_headers()
+                return
+
+            if path == "/api/adb/status":
+                fap = _import_autopilot()
+                adb_installed = bool(shutil.which("adb"))
+                devs: List[str] = []
+                if adb_installed:
+                    try:
+                        devs = fap.AdbController().list_devices()
+                    except Exception:  # noqa: BLE001
+                        devs = []
+                cfg = fap.load_adb_config()
+                with lock:
+                    running = state["running"]
+                    logs = list(state["logs"][-25:])
+                    last_res = state["last_result"]
+                    last_err = state["last_error"]
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "version": __version__,
+                        "adb_installed": adb_installed,
+                        "connected": bool(devs),
+                        "serial": devs[0] if devs else "",
+                        "saved_ip": cfg.get("last_ip", ""),
+                        "gateway_ip": fap.detect_default_gateway_ip() or "",
+                        "running": running,
+                        "logs": logs,
+                        "last_error": last_err,
+                        "last_result": last_res,
+                    },
+                )
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            body = self._read_json()
+            fap = _import_autopilot()
+
+            if path == "/api/adb/install":
+                try:
+                    _log("Installing Android Debug Bridge (adb) via apt...")
+                    fap.AdbController.ensure_adb_installed(auto_install=True)
+                    _log("adb installed cleanly.")
+                    self._send_json(200, {"ok": True, "message": "adb installed!"})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/adb/autoconnect":
+                try:
+                    if not shutil.which("adb"):
+                        fap.AdbController.ensure_adb_installed(auto_install=True)
+                    host = sanitize_terminal_text(str(body.get("host", ""))).split(":")[0].strip() or None
+                    _log("Scanning for active Pixel Wireless Debugging / port 5555...")
+                    cands = fap.detect_candidate_host_ips(extra_host=host)
+                    serial = fap.auto_discover_and_connect(cands)
+                    if serial:
+                        _log(f"Connected -> {serial}")
+                        self._send_json(200, {"ok": True, "connected": True, "serial": serial, "message": f"Connected to {serial}"})
+                    else:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": False,
+                                "connected": False,
+                                "serial": "",
+                                "message": "No paired device found yet. Use 1-Time Pair Setup below while Wireless debugging is ON.",
+                            },
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/adb/pair":
+                try:
+                    if not shutil.which("adb"):
+                        fap.AdbController.ensure_adb_installed(auto_install=True)
+                    raw_ip = sanitize_terminal_text(str(body.get("ip", "")))
+                    raw_port = sanitize_terminal_text(str(body.get("pair_port", "")))
+                    raw_code = re.sub(r"\D+", "", sanitize_terminal_text(str(body.get("code", ""))))
+
+                    # Support pasting full IP:PORT into either box
+                    if ":" in raw_ip and not raw_port:
+                        raw_ip, raw_port = raw_ip.rsplit(":", 1)
+                    elif ":" in raw_port and not raw_ip:
+                        raw_ip, raw_port = raw_port.rsplit(":", 1)
+                    raw_port_digits = re.sub(r"\D+", "", raw_port)
+
+                    if len(raw_code) < 4:
+                        self._send_json(400, {"ok": False, "message": "Enter the 6-digit pairing code shown in the popup."})
+                        return
+
+                    cands = fap.detect_candidate_host_ips(extra_host=raw_ip or None)
+                    if not cands:
+                        self._send_json(400, {"ok": False, "message": "Enter your phone's Wi-Fi IP (e.g. 192.168.1.42)."})
+                        return
+
+                    targets: List[Tuple[str, int]] = []
+                    if raw_port_digits:
+                        p_num = int(raw_port_digits)
+                        for ip in cands:
+                            targets.append((ip, p_num))
+                    else:
+                        # Auto-scan ephemeral ports when user leaves Popup Port blank
+                        mdns = fap.discover_mdns_adb_services(timeout_sec=0.6)
+                        for ip, p, _n in mdns["pairing"]:
+                            targets.append((ip, p))
+                        for ip in cands[:2]:
+                            for p in fap.scan_open_tcp_ports(ip):
+                                if (ip, p) not in targets:
+                                    targets.append((ip, p))
+
+                    if not targets:
+                        self._send_json(
+                            400,
+                            {"ok": False, "message": "Enter the 5-digit port from the 'Pair device with pairing code' popup."},
+                        )
+                        return
+
+                    pair_ok = False
+                    working_ip = cands[0]
+                    last_msg = ""
+                    for try_ip, try_port in targets:
+                        _log(f"Trying adb pair {try_ip}:{try_port}...")
+                        ok, out = fap.robust_adb_pair(try_ip, try_port, raw_code)
+                        last_msg = out
+                        if ok:
+                            pair_ok = True
+                            working_ip = try_ip
+                            break
+
+                    if not pair_ok:
+                        _log(f"Pair failed: {last_msg}")
+                        self._send_json(
+                            200,
+                            {
+                                "ok": False,
+                                "paired": False,
+                                "connected": False,
+                                "message": f"Pairing failed ({last_msg or 'check popup stayed open & Wi-Fi IP/port match'}).",
+                            },
+                        )
+                        return
+
+                    fap.save_adb_config({**fap.load_adb_config(), "last_ip": working_ip})
+                    _log(f"Paired with {working_ip}! Auto-finding main Wireless Debugging port...")
+                    time.sleep(0.5)
+                    serial = fap.auto_discover_and_connect([working_ip] + [x for x in cands if x != working_ip])
+                    if serial:
+                        _log(f"Connected -> {serial}")
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "paired": True,
+                                "connected": True,
+                                "serial": serial,
+                                "message": f"Paired & Connected to {serial}!",
+                            },
+                        )
+                    else:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "paired": True,
+                                "connected": False,
+                                "serial": "",
+                                "message": "Paired! Tap Auto-Connect once the pairing popup closes.",
+                            },
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/autopilot/run":
+                with lock:
+                    if state["running"]:
+                        self._send_json(409, {"ok": False, "message": "Autopilot is already running."})
+                        return
+                    state["running"] = True
+                    state["last_error"] = ""
+
+                pattern = str(body.get("pattern", "concentric"))
+                if pattern not in PATTERN_INFO:
+                    pattern = "concentric"
+                mode = str(body.get("mode", "auto"))
+                if mode not in ("auto", "drawer", "island"):
+                    mode = "auto"
+                raw_cnt = body.get("count")
+                cnt = int(raw_cnt) if (raw_cnt is not None and str(raw_cnt).isdigit() and int(raw_cnt) > 0) else None
+                symmetry = max(3, min(10, int(body.get("symmetry", 6) or 6)))
+                plane = "screen" if body.get("plane") == "screen" else "island"
+                skip_launch = bool(body.get("skip_launch", False))
+                dry_run = bool(body.get("dry_run", False))
+                host_hint = sanitize_terminal_text(str(body.get("host", ""))) or None
+
+                def _exec_run() -> Dict[str, Any]:
+                    cat = Catalog.load(catalog_path)
+                    adb = fap.AdbController(host_hint=host_hint)
+                    _log(f"Starting autopilot ({pattern}, mode={mode}, dry_run={dry_run})...")
+                    res = fap.run_autopilot(
+                        adb=adb,
+                        catalog=cat,
+                        pattern=pattern,
+                        mode=mode,
+                        count=cnt,
+                        symmetry=symmetry,
+                        plane=plane,
+                        countdown=0 if dry_run else 1,
+                        skip_launch=skip_launch,
+                        dry_run=dry_run,
+                    )
+                    with lock:
+                        state["last_result"] = res
+                    _log(
+                        f"Finished: {res.get('detected_island', 0)} island + "
+                        f"{res.get('detected_drawer', 0)} drawer items, "
+                        f"{res.get('executed_moves', 0)} moves executed."
+                    )
+                    return res
+
+                if dry_run:
+                    try:
+                        res = _exec_run()
+                        self._send_json(200, {"ok": True, "result": res})
+                    except Exception as exc:  # noqa: BLE001
+                        with lock:
+                            state["last_error"] = str(exc)
+                        _log(f"Error: {exc}")
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    finally:
+                        with lock:
+                            state["running"] = False
+                    return
+
+                def _bg() -> None:
+                    try:
+                        time.sleep(1.2)
+                        _exec_run()
+                    except Exception as exc:  # noqa: BLE001
+                        with lock:
+                            state["last_error"] = str(exc)
+                        _log(f"Error: {exc}")
+                    finally:
+                        with lock:
+                            state["running"] = False
+
+                threading.Thread(target=_bg, daemon=True).start()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "started": True,
+                        "message": f"Opening Froggy's World & placing {pattern} pattern... Swipe Home anytime to stop.",
+                    },
+                )
+                return
+
+            self.send_response(404)
+            self.end_headers()
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[studio] {self.address_string()} - {fmt % args}\n")
 
-    class ReusableTCPServer(socketserver.TCPServer):
+    class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
+        daemon_threads = True
 
+    return ReusableThreadingHTTPServer((bind, port), StudioHandler)
+
+
+def serve_studio(
+    html_path: Path,
+    bind: str = "0.0.0.0",
+    port: int = 8765,
+    catalog_path: Path = DEFAULT_CATALOG_PATH,
+) -> None:
     env = detect_environment()
     cols = shutil.get_terminal_size(fallback=(64, 24)).columns
     if cols < 60:
@@ -2529,21 +2852,22 @@ def serve_studio(html_path: Path, bind: str = "0.0.0.0", port: int = 8765) -> No
         print(f"   http://localhost:{port}/")
         for ip in env["local_ips"]:
             print(f"   or http://{ip}:{port}/")
-        print(f"HTML file: {html_path}")
         print("Ctrl+C to stop.")
     else:
-        print(f"Froggy Geo Studio HTTP Server listening on http://{bind}:{port}/")
+        print(f"Froggy Geo Studio Live Server listening on http://{bind}:{port}/")
         print(f"  - Pixel 11 Pro AVF Port Control: allow port {port}, then open http://localhost:{port}/ in Chrome")
         for ip in env["local_ips"]:
             print(f"  - Direct Android Chrome Container IP: http://{ip}:{port}/")
         print(f"  - Offline HTML File: {html_path}")
         print("Press Ctrl+C to stop.")
 
-    with ReusableTCPServer((bind, port), StudioHandler) as httpd:
-        try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
-            print("\nStudio server stopped.")
+    httpd = create_studio_server(html_path=html_path, catalog_path=catalog_path, bind=bind, port=port)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStudio server stopped.")
+    finally:
+        httpd.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -2793,7 +3117,7 @@ def cmd_studio(args: argparse.Namespace) -> int:
 
     if args.export_only:
         return 0
-    serve_studio(out_path, bind=args.bind, port=args.port)
+    serve_studio(out_path, bind=args.bind, port=args.port, catalog_path=Path(args.catalog))
     return 0
 
 
@@ -2998,6 +3322,22 @@ def cmd_update(_args: argparse.Namespace) -> int:
     if installer.is_file():
         subprocess.run(["bash", str(installer)], check=False)
     print(f"\nUpdated cleanly to {tag}!")
+    return 0
+
+
+def cmd_usb_unlock(args: argparse.Namespace) -> int:
+    """Runs `adb tcpip 5555` over USB so on-phone droid@debian connects cleanly without pairing codes."""
+    if not shutil.which("adb"):
+        raise RuntimeError("adb not found on PATH. Install android-tools / adb first.")
+    cmd = ["adb"]
+    if args.serial:
+        cmd += ["-s", args.serial]
+    cmd += ["tcpip", str(args.port)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    print((proc.stdout + proc.stderr).strip())
+    if proc.returncode != 0:
+        raise RuntimeError("Make sure your Pixel is plugged in via USB-C and 'Allow USB debugging' is tapped.")
+    print(f"Unlocked port {args.port}! Now unplug USB and tap 'Auto-Connect' in http://localhost:8765.")
     return 0
 
 
@@ -3230,6 +3570,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--serial", default=None)
     p_cap.add_argument("--out", default=None)
     p_cap.set_defaults(func=cmd_adb_capture)
+
+    p_usb = sub.add_parser("usb-unlock", help="Unlock port 5555 via USB-C once so on-phone ADB connects with zero pairing codes.")
+    p_usb.add_argument("--serial", default=None)
+    p_usb.add_argument("--port", type=int, default=5555)
+    p_usb.set_defaults(func=cmd_usb_unlock)
 
     p_upd = sub.add_parser("update", help="Self-update froggy-geo-studio to the latest GitHub release.")
     p_upd.set_defaults(func=cmd_update)

@@ -209,6 +209,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .move-item.cur { background: rgba(56, 242, 255, 0.14); border-left: 3px solid var(--cyan); }
   .hint { font-size: 11px; color: var(--muted); margin-top: 5px; }
   input[type="file"] { display: none; }
+  .live-card { grid-column: 1 / -1; border-color: var(--green); }
+  .live-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: 8px; }
+  .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .field input { width: 100%; font-size: 16px; padding: 9px 10px; }
+  .big-btn { font-size: 14px; padding: 11px 14px; border-radius: 6px; }
+  .status-msg { font-size: 12px; padding: 7px 10px; border-radius: 5px; background: #07120d; border: 1px solid var(--border); margin-top: 6px; color: var(--text); }
+  .dot-on { color: var(--green); font-weight: 800; }
+  .dot-off { color: var(--amber); font-weight: 800; }
 </style>
 </head>
 <body>
@@ -224,6 +232,65 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 </header>
 
 <main class="shell">
+  <!-- TOP FULL-WIDTH: LIVE PIXEL 11 PRO 1-TAP AUTOPILOT CONTROL CENTER -->
+  <section class="card live-card" id="liveAutopilotCard">
+    <div class="card-h">
+      <span>LIVE PIXEL AUTOPILOT // AUTO-OPEN FROGGY'S WORLD &amp; PLACE OWNED ITEMS</span>
+      <span id="adbPill" class="dot-off">&#9679; Checking connection...</span>
+    </div>
+    <div class="card-b" id="liveOfflineMsg" style="display:none;color:var(--muted);">
+      Opened as an offline file. To enable 1-tap auto-open &amp; placement, run <code>froggy studio</code> in Terminal and open <strong>http://localhost:8765</strong> in Chrome.
+    </div>
+    <div class="card-b" id="liveControls">
+      <div class="row">
+        <button id="btnInstallAdb" class="warn big-btn" style="display:none;" onclick="installAdbNow()">1-Tap Install ADB</button>
+        <button class="big-btn" onclick="autoConnectAdb()">Auto-Connect Phone</button>
+        <button id="btnTogglePair" class="active big-btn" onclick="togglePairBox()">1-Time Pair Setup</button>
+      </div>
+
+      <div id="pairBox" style="background:#07120d;border:1px solid var(--border);border-radius:6px;padding:10px;margin:8px 0;">
+        <div style="font-size:12px;color:var(--cyan);font-weight:700;margin-bottom:6px;">
+          Simple 1-Time Pair (No QR Codes Needed!):
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:8px;line-height:1.5;">
+          1. Put <strong>Settings &rarr; Developer options &rarr; Wireless debugging</strong> on top &amp; <strong>Chrome</strong> on bottom in Split Screen.<br>
+          2. Tap <strong>Pair device with pairing code</strong> on top.<br>
+          3. Enter the numbers from that popup below &amp; tap <strong>Pair &amp; Connect Now</strong>.
+        </div>
+        <div class="live-grid">
+          <div class="field">
+            <label for="pairIp">Wi-Fi IP (from popup)</label>
+            <input id="pairIp" type="text" inputmode="decimal" placeholder="192.168.1.42">
+          </div>
+          <div class="field">
+            <label for="pairPort">Popup Port (5 digits)</label>
+            <input id="pairPort" type="tel" inputmode="numeric" pattern="[0-9]*" placeholder="e.g. 37841">
+          </div>
+          <div class="field">
+            <label for="pairCode">6-Digit Pairing Code</label>
+            <input id="pairCode" type="tel" inputmode="numeric" pattern="[0-9]*" placeholder="e.g. 654321">
+          </div>
+        </div>
+        <button class="primary big-btn" style="width:100%;" onclick="pairAndConnectNow()">Pair &amp; Connect Now</button>
+      </div>
+
+      <div class="row" style="margin-top:8px;">
+        <select id="autoModeSel" style="font-size:14px;padding:9px;">
+          <option value="auto">Mode: Island + Owned Bag</option>
+          <option value="drawer">Mode: Owned Bag Only</option>
+          <option value="island">Mode: Rearrange Island Only</option>
+        </select>
+        <input id="autoCount" type="tel" inputmode="numeric" pattern="[0-9]*" placeholder="Items: Auto" style="width:110px;font-size:14px;padding:9px;">
+        <label class="pill"><input id="autoSkipLaunch" type="checkbox"> Game already open</label>
+      </div>
+      <div class="row" style="margin-top:6px;">
+        <button class="big-btn" style="flex:1;" onclick="runLiveAutopilot(true)">Scan Owned Items (Preview)</button>
+        <button class="primary big-btn" style="flex:1.4;" onclick="runLiveAutopilot(false)">&#9654; Auto-Open Froggy's World &amp; Place Pattern</button>
+      </div>
+      <div class="status-msg" id="liveStatusMsg">Ready. Connect once above, choose a geometric pattern below, then tap Auto-Open &amp; Place. (Swipe Home anytime to stop immediately.)</div>
+    </div>
+  </section>
+
   <!-- LEFT: INTERACTIVE ISOMETRIC CANVAS + STEP PLAYER -->
   <section class="card">
     <div class="card-h">
@@ -1272,6 +1339,143 @@ if (INITIAL.plan && Array.isArray(INITIAL.plan.placements) && INITIAL.plan.place
   loadPreset('demo');
 }
 requestAnimationFrame(animLoop);
+
+// ---------------------------------------------------------------------------
+// Live Pixel 11 Pro Full-Stack Autopilot Bridge (when served on http://)
+// ---------------------------------------------------------------------------
+const IS_LIVE_HTTP = location.protocol === 'http:' || location.protocol === 'https:';
+let livePollTimer = null;
+
+function setLiveMsg(txt, isErr = false) {
+  const el = document.getElementById('liveStatusMsg');
+  if (!el) return;
+  el.textContent = txt;
+  el.style.borderColor = isErr ? 'var(--crimson)' : 'var(--border)';
+  el.style.color = isErr ? 'var(--crimson)' : 'var(--text)';
+}
+
+function togglePairBox() {
+  const box = document.getElementById('pairBox');
+  box.style.display = box.style.display === 'none' ? 'block' : 'none';
+}
+
+async function pollAdbStatus() {
+  if (!IS_LIVE_HTTP) return;
+  try {
+    const res = await fetch('/api/adb/status', { cache: 'no-store' });
+    if (!res.ok) return;
+    const d = await res.json();
+    const pill = document.getElementById('adbPill');
+    const installBtn = document.getElementById('btnInstallAdb');
+    installBtn.style.display = d.adb_installed ? 'none' : 'inline-block';
+    if (d.connected) {
+      pill.className = 'dot-on';
+      pill.innerHTML = `&#9679; Connected (${d.serial})`;
+      document.getElementById('pairBox').style.display = 'none';
+    } else {
+      pill.className = 'dot-off';
+      pill.innerHTML = d.adb_installed ? '&#9679; Not Paired Yet' : '&#9679; ADB Not Installed Yet';
+    }
+    const ipIn = document.getElementById('pairIp');
+    if (ipIn && !ipIn.value && d.saved_ip) ipIn.value = d.saved_ip;
+    if (d.last_error) setLiveMsg(d.last_error, true);
+    else if (d.logs && d.logs.length) setLiveMsg(d.logs[d.logs.length - 1], false);
+  } catch (_e) {}
+}
+
+async function installAdbNow() {
+  setLiveMsg('Installing adb inside Debian Terminal... (takes ~15s)');
+  try {
+    const res = await fetch('/api/adb/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const d = await res.json();
+    setLiveMsg(d.ok ? 'ADB installed! Now tap Pair & Connect below.' : (d.error || 'Install failed.'), !d.ok);
+    pollAdbStatus();
+  } catch (e) { setLiveMsg('Error: ' + e, true); }
+}
+
+async function autoConnectAdb() {
+  setLiveMsg('Scanning for your Pixel Wireless Debugging port...');
+  const host = document.getElementById('pairIp').value.trim();
+  try {
+    const res = await fetch('/api/adb/autoconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host })
+    });
+    const d = await res.json();
+    setLiveMsg(d.message || d.error || 'Done.', !d.ok);
+    pollAdbStatus();
+  } catch (e) { setLiveMsg('Error: ' + e, true); }
+}
+
+async function pairAndConnectNow() {
+  const ip = document.getElementById('pairIp').value.trim();
+  const pair_port = document.getElementById('pairPort').value.trim();
+  const code = document.getElementById('pairCode').value.trim();
+  if (!code) { setLiveMsg('Enter the 6-digit pairing code shown in the popup first.', true); return; }
+  setLiveMsg('Pairing & auto-connecting to your Pixel...');
+  try {
+    const res = await fetch('/api/adb/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip, pair_port, code })
+    });
+    const d = await res.json();
+    setLiveMsg(d.message || d.error || 'Done.', !d.ok);
+    if (d.connected) {
+      document.getElementById('pairCode').value = '';
+      document.getElementById('pairPort').value = '';
+    }
+    pollAdbStatus();
+  } catch (e) { setLiveMsg('Error: ' + e, true); }
+}
+
+async function runLiveAutopilot(dryRun) {
+  const pattern = document.getElementById('patternSel').value;
+  const plane = document.getElementById('planeSel').value;
+  const symmetry = parseInt(document.getElementById('symRange').value, 10) || 6;
+  const mode = document.getElementById('autoModeSel').value;
+  const cntRaw = document.getElementById('autoCount').value.trim();
+  const count = cntRaw ? parseInt(cntRaw, 10) : null;
+  const skip_launch = document.getElementById('autoSkipLaunch').checked;
+  const host = document.getElementById('pairIp').value.trim();
+  setLiveMsg(dryRun ? 'Launching & scanning your owned Froggy items...' : `Starting live ${pattern} autopilot — switching to Froggy's World!`);
+  try {
+    const res = await fetch('/api/autopilot/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pattern, plane, symmetry, mode, count, skip_launch, dry_run: dryRun, host })
+    });
+    const d = await res.json();
+    if (!d.ok) {
+      setLiveMsg(d.error || d.message || 'Autopilot failed.', true);
+      return;
+    }
+    if (dryRun && d.result && d.result.plan) {
+      const pl = d.result.plan;
+      state.plan = pl;
+      state.items = (pl.placements || []).map(p => ({
+        uid: p.uid, item_id: p.item_id, placed: p.placed,
+        u: p.start_island ? p.start_island[0] : p.target_island[0],
+        v: p.start_island ? p.start_island[1] : p.target_island[1]
+      }));
+      state.stepIdx = 0;
+      updateUI(); draw();
+      setLiveMsg(`Scan complete: found ${d.result.detected_island} island item(s) & ${d.result.detected_drawer} bag item(s). Preview loaded below!`);
+    } else {
+      setLiveMsg(d.message || 'Running live in Froggy\'s World! Swipe Home anytime to stop.');
+    }
+  } catch (e) { setLiveMsg('Error: ' + e, true); }
+}
+
+if (!IS_LIVE_HTTP) {
+  document.getElementById('liveControls').style.display = 'none';
+  document.getElementById('liveOfflineMsg').style.display = 'block';
+  document.getElementById('adbPill').textContent = 'Offline Blueprint Mode';
+} else {
+  pollAdbStatus();
+  livePollTimer = setInterval(pollAdbStatus, 4000);
+}
 </script>
 </body>
 </html>

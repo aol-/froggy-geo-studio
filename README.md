@@ -23,12 +23,16 @@ Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place d
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install `froggy-geo-studio` (`v1.2.1`)
+### 2. Install & Launch the Touch Control Center (`v1.3.0`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -fsSL https://labs.yuup.com/froggy-geo-studio-v1.2.1.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh
+curl -fsSL https://labs.yuup.com/froggy-geo-studio-v1.3.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
 ```
+
+1. Tap the top-right **Port Control** icon in Terminal to allow port **`8765`**.
+2. Open **`http://localhost:8765`** in Chrome on your Pixel 11 Pro.
+3. Everything else — 1-time phone pairing (using Chrome's clean 0–9 numeric keypad, zero QR codes), picking any of the 7 geometric patterns, previewing owned items, and tapping **▶ Auto-Open Froggy's World & Place Pattern** — works with big touch buttons right inside Chrome.
 
 Future updates take a single short command:
 

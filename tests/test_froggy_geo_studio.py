@@ -663,5 +663,86 @@ class TestQrAndAutoPairing(unittest.TestCase):
         self.assertEqual(fgs.sanitize_terminal_text("^[[F654321^[[H"), "654321")
 
 
+class TestStudioLiveHttpApi(unittest.TestCase):
+    def test_studio_http_api_status_pair_and_dry_run_autopilot(self) -> None:
+        import threading
+        import urllib.request
+        from unittest import mock
+
+        import froggy_autopilot as fap
+
+        catalog = fgs.Catalog.load()
+        with tempfile.TemporaryDirectory() as td:
+            html_p = Path(td) / "studio.html"
+            fgs.export_studio_html(html_p, catalog=catalog)
+            httpd = fgs.create_studio_server(html_p, bind="127.0.0.1", port=0)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1. GET / returns updated HTML with Live Pixel Autopilot panel
+                with urllib.request.urlopen(f"{base}/", timeout=5) as r0:
+                    html = r0.read().decode("utf-8")
+                    self.assertIn("LIVE PIXEL AUTOPILOT", html)
+                    self.assertIn("pairAndConnectNow", html)
+
+                # 2. GET /api/adb/status
+                with urllib.request.urlopen(f"{base}/api/adb/status", timeout=5) as r1:
+                    st = json.loads(r1.read().decode("utf-8"))
+                    self.assertTrue(st["ok"])
+                    self.assertEqual(st["version"], fgs.__version__)
+
+                # 3. POST /api/adb/pair (mocked robust_adb_pair + auto_discover_and_connect)
+                with (
+                    mock.patch.object(fgs.shutil, "which", return_value="/usr/bin/adb"),
+                    mock.patch.object(fap, "robust_adb_pair", return_value=(True, "Successfully paired")),
+                    mock.patch.object(fap, "auto_discover_and_connect", return_value="192.168.1.42:41923"),
+                    mock.patch.object(fap, "save_adb_config"),
+                ):
+                    req = urllib.request.Request(
+                        f"{base}/api/adb/pair",
+                        data=json.dumps({"ip": "192.168.1.42", "pair_port": "37841", "code": "654321"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as r2:
+                        pr = json.loads(r2.read().decode("utf-8"))
+                        self.assertTrue(pr["ok"])
+                        self.assertTrue(pr["paired"])
+                        self.assertTrue(pr["connected"])
+                        self.assertEqual(pr["serial"], "192.168.1.42:41923")
+
+                # 4. POST /api/autopilot/run (dry_run=True mocked)
+                fake_plan = {
+                    "pattern": "heart",
+                    "placements": [],
+                    "moves": [],
+                    "metrics": {"active_moves": 0},
+                }
+                fake_res = {
+                    "dry_run": True,
+                    "detected_island": 5,
+                    "detected_drawer": 3,
+                    "executed_moves": 0,
+                    "plan": fake_plan,
+                }
+                with mock.patch.object(fap, "run_autopilot", return_value=fake_res):
+                    req2 = urllib.request.Request(
+                        f"{base}/api/autopilot/run",
+                        data=json.dumps({"pattern": "heart", "mode": "auto", "dry_run": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=5) as r3:
+                        ar = json.loads(r3.read().decode("utf-8"))
+                        self.assertTrue(ar["ok"])
+                        self.assertEqual(ar["result"]["detected_island"], 5)
+                        self.assertEqual(ar["result"]["detected_drawer"], 3)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
