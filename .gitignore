@@ -9,4 +9,9 @@ out/
 .DS_Store
 /froggy
 /froggy-geo-studio
+android-app/build/
+*.keystore
+*.jks
+*.idsig
+
 

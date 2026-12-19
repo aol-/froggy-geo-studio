@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep emerald rounded square backdrop -->
+    <path
+        android:fillColor="#0B221D"
+        android:pathData="M18,0 L90,0 Q108,0 108,18 L108,90 Q108,108 90,108 L18,108 Q0,108 0,90 L0,18 Q0,0 18,0 Z" />
+
+    <!-- Subtle outer border ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M20,6 L88,6 Q102,6 102,20 L102,88 Q102,102 88,102 L20,102 Q6,102 6,88 L6,20 Q6,6 20,6 Z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#10B981" />
+
+    <!-- Isometric diamond island shadow -->
+    <path
+        android:fillColor="#064E3B"
+        android:pathData="M54,32 L92,56 L54,84 L16,56 Z" />
+
+    <!-- Isometric emerald island deck -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,28 L90,52 L54,76 L18,52 Z" />
+
+    <!-- Inner geometric golden ring ellipse -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,36 A24,13 0 1,0 54.01,36 Z"
+        android:strokeWidth="2.6"
+        android:strokeColor="#FBBF24" />
+
+    <!-- Symmetry diamond nodes -->
+    <path
+        android:fillColor="#FEF3C7"
+        android:pathData="M54,33 A3,3 0 1,0 54.01,33 Z" />
+    <path
+        android:fillColor="#FEF3C7"
+        android:pathData="M78,49 A3,3 0 1,0 78.01,49 Z" />
+    <path
+        android:fillColor="#FEF3C7"
+        android:pathData="M54,65 A3,3 0 1,0 54.01,65 Z" />
+    <path
+        android:fillColor="#FEF3C7"
+        android:pathData="M30,49 A3,3 0 1,0 30.01,49 Z" />
+
+    <!-- Stylized Mushroom House stem -->
+    <path
+        android:fillColor="#FEF3C7"
+        android:pathData="M48,47 L60,47 L61,56 L47,56 Z" />
+
+    <!-- Red-capped Mushroom House roof -->
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M42,48 Q54,32 66,48 Z" />
+
+    <!-- Roof white dots -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50,42 A2,2 0 1,0 50.01,42 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M58,43 A1.8,1.8 0 1,0 58.01,43 Z" />
+</vector>

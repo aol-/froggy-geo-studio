@@ -1,0 +1,2356 @@
+package com.yuup.froggygeostudio;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Pure-Java geometry, Hungarian assignment, Stash-hazard waypoint routing,
+ * seed-safe nursery cycle-breaking move sequencer, and computer-vision frame scanner
+ * for Google's Froggy's World. Zero android.* dependencies so it can be verified
+ * directly on desktop JVM as well as inside Android DEX.
+ *
+ * License: GPL-3.0-or-later
+ */
+public final class FroggyCore {
+
+    public static final double GOLDEN_RATIO = (1.0 + Math.sqrt(5.0)) / 2.0;
+    public static final double GOLDEN_ANGLE = 2.0 * Math.PI / (GOLDEN_RATIO * GOLDEN_RATIO);
+
+    public static final String[] PATTERNS = new String[] {
+            "concentric",
+            "phyllotaxis",
+            "hex-lattice",
+            "diamond-grid",
+            "star-rose",
+            "heart",
+            "themed-zones"
+    };
+
+    public static final List<String> COLOR_ORDER = Arrays.asList(
+            "ivory", "gold", "amber", "crimson", "violet", "cyan", "emerald", "wood", "stone"
+    );
+
+    private FroggyCore() {}
+
+    // -------------------------------------------------------------------------
+    // Core Data Models
+    // -------------------------------------------------------------------------
+
+    public static final class CircleObstacle {
+        public final double u;
+        public final double v;
+        public final double r;
+        public final double buffer;
+
+        public CircleObstacle(double u, double v, double r, double buffer) {
+            this.u = u;
+            this.v = v;
+            this.r = r;
+            this.buffer = buffer;
+        }
+
+        public double effectiveR() {
+            return r + buffer;
+        }
+    }
+
+    public static final class IslandProfile {
+        public final String name;
+        public final int width;
+        public final int height;
+        public final double cx;
+        public final double cy;
+        public final double sx;
+        public final double sy;
+        public final double topHeaderY;
+        public final double bottomDrawerY;
+        public CircleObstacle house;
+        public CircleObstacle stash;
+        public final double islandRadius;
+        public final double islandExponent;
+
+        public IslandProfile(
+                String name, int width, int height,
+                double cx, double cy, double sx, double sy,
+                double topHeaderY, double bottomDrawerY,
+                CircleObstacle house, CircleObstacle stash,
+                double islandRadius, double islandExponent) {
+            this.name = name;
+            this.width = width;
+            this.height = height;
+            this.cx = cx;
+            this.cy = cy;
+            this.sx = sx;
+            this.sy = sy;
+            this.topHeaderY = topHeaderY;
+            this.bottomDrawerY = bottomDrawerY;
+            this.house = house;
+            this.stash = stash;
+            this.islandRadius = islandRadius;
+            this.islandExponent = islandExponent;
+        }
+
+        public IslandProfile copy() {
+            return new IslandProfile(
+                    name, width, height, cx, cy, sx, sy, topHeaderY, bottomDrawerY,
+                    new CircleObstacle(house.u, house.v, house.r, house.buffer),
+                    new CircleObstacle(stash.u, stash.v, stash.r, stash.buffer),
+                    islandRadius, islandExponent
+            );
+        }
+
+        public double[] islandToScreen(double u, double v) {
+            double x = cx + (u - v) * sx;
+            double y = cy + (u + v) * sy;
+            return new double[] { x, y };
+        }
+
+        public double[] screenToIsland(double x, double y) {
+            double dx = (x - cx) / sx;
+            double dy = (y - cy) / sy;
+            double u = 0.5 * (dx + dy);
+            double v = 0.5 * (dy - dx);
+            return new double[] { u, v };
+        }
+
+        public double superellipseNorm(double u, double v) {
+            double p = islandExponent;
+            return Math.pow(Math.pow(Math.abs(u), p) + Math.pow(Math.abs(v), p), 1.0 / p);
+        }
+
+        public boolean isInsideIsland(double u, double v, double r, double edgeMargin) {
+            return superellipseNorm(u, v) <= (islandRadius - r - edgeMargin);
+        }
+
+        public double[] clampToIsland(double u, double v, double r, double edgeMargin) {
+            double limit = Math.max(0.05, islandRadius - r - edgeMargin);
+            double norm = superellipseNorm(u, v);
+            if (norm > limit && norm > 1e-12) {
+                double scale = limit / norm;
+                return new double[] { u * scale, v * scale };
+            }
+            return new double[] { u, v };
+        }
+
+        public double houseClearance(double u, double v, double r) {
+            return Math.hypot(u - house.u, v - house.v) - (house.effectiveR() + r);
+        }
+
+        public double stashClearance(double u, double v, double r) {
+            return Math.hypot(u - stash.u, v - stash.v) - (stash.effectiveR() + r);
+        }
+
+        public boolean isValidSpot(double u, double v, double r, double margin) {
+            if (!isInsideIsland(u, v, r, margin)) return false;
+            if (houseClearance(u, v, r) < margin) return false;
+            if (stashClearance(u, v, r) < margin) return false;
+            return true;
+        }
+
+        public boolean inBottomDrawerZone(double u, double v) {
+            double[] xy = islandToScreen(u, v);
+            return xy[1] >= bottomDrawerY;
+        }
+    }
+
+    public static IslandProfile buildDeviceProfile(int width, int height) {
+        int w = Math.max(320, width);
+        int h = Math.max(320, height);
+        boolean portrait = h >= w;
+        double refW = portrait ? 1344.0 : 2992.0;
+        double refH = portrait ? 2992.0 : 1344.0;
+        double refCy = portrait ? 1360.0 : 630.0;
+        double refSx = portrait ? 450.0 : 580.0;
+        double refSy = portrait ? 225.0 : 290.0;
+        double refTop = portrait ? 260.0 : 120.0;
+        double refBottom = portrait ? 2240.0 : 1050.0;
+
+        double scaleX = w / refW;
+        double scaleY = h / refH;
+        double scaleIso = Math.min(scaleX, scaleY);
+
+        return new IslandProfile(
+                "android-" + w + "x" + h,
+                w, h,
+                w * 0.5,
+                refCy * scaleY,
+                refSx * scaleIso,
+                refSy * scaleIso,
+                refTop * scaleY,
+                refBottom * scaleY,
+                new CircleObstacle(-0.18, -0.18, 0.23, 0.0),
+                new CircleObstacle(0.62, -0.32, 0.14, 0.06),
+                0.94,
+                2.4
+        );
+    }
+
+    public static final class ItemSpec {
+        public final String id;
+        public final String name;
+        public final String category;
+        public final String weatherPool;
+        public final double footprintRadius;
+        public final int heightTier;
+        public final String colorFamily;
+        public final boolean livingFlora;
+
+        public ItemSpec(
+                String id, String name, String category, String weatherPool,
+                double footprintRadius, int heightTier, String colorFamily, boolean livingFlora) {
+            this.id = id;
+            this.name = name;
+            this.category = category;
+            this.weatherPool = weatherPool;
+            this.footprintRadius = footprintRadius;
+            this.heightTier = heightTier;
+            this.colorFamily = colorFamily;
+            this.livingFlora = livingFlora;
+        }
+    }
+
+    public static final class PlacedItem {
+        public final String uid;
+        public final ItemSpec item;
+        public final boolean placed;
+        public final double startU;
+        public final double startV;
+
+        public PlacedItem(String uid, ItemSpec item, boolean placed, double startU, double startV) {
+            this.uid = uid;
+            this.item = item;
+            this.placed = placed;
+            this.startU = startU;
+            this.startV = startV;
+        }
+    }
+
+    public static final class PatternSlot {
+        public final int slotId;
+        public double u;
+        public double v;
+        public final double anchorU;
+        public final double anchorV;
+        public final int expectedTier;
+        public final String expectedCategory;
+        public final String expectedColor;
+        public final String zoneLabel;
+        public final int ringOrArm;
+        public final double rHint;
+
+        public PatternSlot(
+                int slotId, double u, double v, double anchorU, double anchorV,
+                int expectedTier, String expectedCategory, String expectedColor,
+                String zoneLabel, int ringOrArm, double rHint) {
+            this.slotId = slotId;
+            this.u = u;
+            this.v = v;
+            this.anchorU = anchorU;
+            this.anchorV = anchorV;
+            this.expectedTier = expectedTier;
+            this.expectedCategory = expectedCategory;
+            this.expectedColor = expectedColor;
+            this.zoneLabel = zoneLabel;
+            this.ringOrArm = ringOrArm;
+            this.rHint = rHint;
+        }
+    }
+
+    public static final class MoveStep {
+        public final int step;
+        public final String action; // PLACE_FROM_INVENTORY, DIRECT, STAGE, UNSTAGE, NO_OP
+        public final String uid;
+        public final String itemName;
+        public final String zoneLabel;
+        public final boolean hasStart;
+        public final double fromU;
+        public final double fromV;
+        public final double toU;
+        public final double toV;
+        public final List<double[]> waypointsIsland;
+        public final List<double[]> waypointsScreen;
+        public final double dragPx;
+        public final boolean stashDetour;
+        public final boolean panCameraNorthFirst;
+        public final boolean seedSafe;
+
+        public MoveStep(
+                int step, String action, String uid, String itemName, String zoneLabel,
+                boolean hasStart, double fromU, double fromV, double toU, double toV,
+                List<double[]> waypointsIsland, List<double[]> waypointsScreen,
+                double dragPx, boolean stashDetour, boolean panCameraNorthFirst, boolean seedSafe) {
+            this.step = step;
+            this.action = action;
+            this.uid = uid;
+            this.itemName = itemName;
+            this.zoneLabel = zoneLabel;
+            this.hasStart = hasStart;
+            this.fromU = fromU;
+            this.fromV = fromV;
+            this.toU = toU;
+            this.toV = toV;
+            this.waypointsIsland = waypointsIsland;
+            this.waypointsScreen = waypointsScreen;
+            this.dragPx = dragPx;
+            this.stashDetour = stashDetour;
+            this.panCameraNorthFirst = panCameraNorthFirst;
+            this.seedSafe = seedSafe;
+        }
+    }
+
+    public static final class OptimizationPlan {
+        public final List<MoveStep> moves;
+        public final List<MoveStep> noOps;
+        public final List<double[]> finalTargetsIsland;
+        public final List<Double> finalRadii;
+        public final int totalItems;
+        public final int cyclesBroken;
+        public final int stashDetours;
+        public final int drawerPanWarnings;
+        public final double totalDragPx;
+        public final double dragSavedPct;
+        public final int seedsReverted;
+
+        public OptimizationPlan(
+                List<MoveStep> moves, List<MoveStep> noOps,
+                List<double[]> finalTargetsIsland, List<Double> finalRadii,
+                int totalItems, int cyclesBroken, int stashDetours, int drawerPanWarnings,
+                double totalDragPx, double dragSavedPct, int seedsReverted) {
+            this.moves = moves;
+            this.noOps = noOps;
+            this.finalTargetsIsland = finalTargetsIsland;
+            this.finalRadii = finalRadii;
+            this.totalItems = totalItems;
+            this.cyclesBroken = cyclesBroken;
+            this.stashDetours = stashDetours;
+            this.drawerPanWarnings = drawerPanWarnings;
+            this.totalDragPx = totalDragPx;
+            this.dragSavedPct = dragSavedPct;
+            this.seedsReverted = seedsReverted;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Geometric Pattern Synthesis (All 7 Patterns + Screen/Island Planes)
+    // -------------------------------------------------------------------------
+
+    private static double[] screenUnitToIsland(double px, double py, IslandProfile profile, double scale) {
+        double radPx = Math.min(profile.sx, profile.sy * 1.55) * scale;
+        double sx = profile.cx + px * radPx;
+        double sy = profile.cy + py * radPx;
+        return profile.screenToIsland(sx, sy);
+    }
+
+    private static double[] pointPlaneTransform(double a, double b, String plane, IslandProfile profile) {
+        if ("screen".equals(plane)) {
+            return screenUnitToIsland(a, b, profile, 0.86);
+        }
+        return new double[] { a, b };
+    }
+
+    private static List<ItemSpec> colorAlternatingOrder(List<ItemSpec> items) {
+        Map<String, List<ItemSpec>> buckets = new LinkedHashMap<>();
+        for (ItemSpec it : items) {
+            buckets.computeIfAbsent(it.colorFamily, k -> new ArrayList<>()).add(it);
+        }
+        List<String> keys = new ArrayList<>(buckets.keySet());
+        keys.sort((c1, c2) -> {
+            int cmp = Integer.compare(buckets.get(c2).size(), buckets.get(c1).size());
+            if (cmp != 0) return cmp;
+            int i1 = COLOR_ORDER.indexOf(c1);
+            int i2 = COLOR_ORDER.indexOf(c2);
+            return Integer.compare(i1 >= 0 ? i1 : 99, i2 >= 0 ? i2 : 99);
+        });
+        List<ItemSpec> ordered = new ArrayList<>(items.size());
+        boolean progress = true;
+        while (progress) {
+            progress = false;
+            for (String k : keys) {
+                List<ItemSpec> b = buckets.get(k);
+                if (!b.isEmpty()) {
+                    ordered.add(b.remove(0));
+                    progress = true;
+                }
+            }
+        }
+        return ordered;
+    }
+
+    private static List<PatternSlot> generateConcentric(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        int n = items.size();
+        List<ItemSpec> sorted = new ArrayList<>(items);
+        sorted.sort(Comparator.comparingInt((ItemSpec it) -> it.heightTier)
+                .thenComparingDouble(it -> it.footprintRadius)
+                .thenComparing(it -> it.name));
+
+        List<ItemSpec> flat = new ArrayList<>(n);
+        for (int t = 0; t <= 3; t++) {
+            List<ItemSpec> grp = new ArrayList<>();
+            for (ItemSpec it : sorted) {
+                if (it.heightTier == t) grp.add(it);
+            }
+            if (!grp.isEmpty()) flat.addAll(colorAlternatingOrder(grp));
+        }
+        for (ItemSpec it : sorted) {
+            if (it.heightTier < 0 || it.heightTier > 3) flat.add(it);
+        }
+
+        double centerU = "island".equals(plane) ? 0.04 : 0.0;
+        double centerV = "island".equals(plane) ? 0.06 : 0.0;
+
+        double[] baseRadii = new double[] { 0.24, 0.43, 0.62, 0.79, 0.89 };
+        List<Double> ringRadii = new ArrayList<>();
+        List<List<ItemSpec>> ringChunks = new ArrayList<>();
+        int idx = 0;
+        int ringIdx = 0;
+        while (idx < n) {
+            double r = ringIdx < baseRadii.length ? baseRadii[ringIdx] : Math.min(0.88, 0.24 + 0.17 * ringIdx);
+            int endLook = Math.min(n, idx + 8);
+            double radSum = 0.0;
+            for (int k = idx; k < endLook; k++) radSum += flat.get(k).footprintRadius;
+            double avgRad = radSum / Math.max(1, endLook - idx);
+            int minCap = (ringIdx == 0 && n >= symmetry) ? Math.max(3, symmetry) : 4;
+            int cap = Math.max(minCap, (int) ((2.0 * Math.PI * r * 0.74) / Math.max(0.11, 2.25 * avgRad)));
+            if (ringIdx >= 3) cap = Math.max(cap, n - idx);
+            int chunkEnd = Math.min(n, idx + cap);
+            ringRadii.add(r);
+            ringChunks.add(new ArrayList<>(flat.subList(idx, chunkEnd)));
+            idx = chunkEnd;
+            ringIdx++;
+        }
+
+        List<PatternSlot> slots = new ArrayList<>(n);
+        int slotId = 0;
+        for (int rIdx = 0; rIdx < ringChunks.size(); rIdx++) {
+            double radius = ringRadii.get(rIdx);
+            List<ItemSpec> chunk = ringChunks.get(rIdx);
+            int k = chunk.size();
+            int sampleCount = Math.max(72, k * 12);
+            double phase = (Math.PI / Math.max(3, symmetry)) * (rIdx % 2);
+            List<double[]> validPts = new ArrayList<>();
+            for (int s = 0; s < sampleCount; s++) {
+                double theta = phase + 2.0 * Math.PI * s / sampleCount;
+                double[] uv = pointPlaneTransform(centerU + radius * Math.cos(theta), centerV + radius * Math.sin(theta), plane, profile);
+                if (profile.isValidSpot(uv[0], uv[1], 0.055, 0.008)) {
+                    validPts.add(new double[] { theta, uv[0], uv[1] });
+                }
+            }
+            if (validPts.size() < k) {
+                double[] drs = new double[] { 0.07, -0.07, 0.13, -0.13 };
+                for (double dr : drs) {
+                    double rr = Math.max(0.12, Math.min(0.86, radius + dr));
+                    for (int s = 0; s < 48; s++) {
+                        double theta = phase + 2.0 * Math.PI * s / 48.0;
+                        double[] uv = pointPlaneTransform(centerU + rr * Math.cos(theta), centerV + rr * Math.sin(theta), plane, profile);
+                        if (profile.isValidSpot(uv[0], uv[1], 0.055, 0.006)) {
+                            validPts.add(new double[] { theta, uv[0], uv[1] });
+                        }
+                    }
+                }
+            }
+            if (validPts.isEmpty()) {
+                for (int i = 0; i < k; i++) {
+                    double th = 2.0 * Math.PI * i / Math.max(1, k);
+                    validPts.add(new double[] { th, 0.3 * Math.cos(i), 0.3 * Math.sin(i) });
+                }
+            }
+
+            for (int j = 0; j < k; j++) {
+                ItemSpec it = chunk.get(j);
+                int pick = k > 1 ? (int) Math.round(j * (validPts.size() - 1.0) / (k - 1.0)) : 0;
+                double[] pt = validPts.get(Math.min(pick, validPts.size() - 1));
+                slots.add(new PatternSlot(
+                        slotId++, pt[1], pt[2], pt[1], pt[2],
+                        it.heightTier, it.category, it.colorFamily,
+                        "Ring " + (rIdx + 1), rIdx + 1, it.footprintRadius
+                ));
+            }
+        }
+        return slots;
+    }
+
+    private static List<PatternSlot> generatePhyllotaxis(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        int n = items.size();
+        List<ItemSpec> ordered = new ArrayList<>(items);
+        ordered.sort(Comparator.comparingDouble((ItemSpec it) -> it.footprintRadius)
+                .thenComparingInt(it -> it.heightTier)
+                .thenComparing(it -> it.colorFamily));
+
+        double totalArea = 0.0;
+        for (ItemSpec it : ordered) {
+            double rr = it.footprintRadius + 0.012;
+            totalArea += Math.PI * rr * rr;
+        }
+        double scaleC = Math.max(0.115, Math.min(0.185, Math.sqrt(Math.max(0.12, totalArea * 1.45) / Math.max(1, n)) * 1.08));
+        double phaseOffset = (symmetry % 12) * 0.21;
+
+        List<PatternSlot> slots = new ArrayList<>(n);
+        int k = 1;
+        int resets = 0;
+        while (slots.size() < n && k < 1200) {
+            ItemSpec it = ordered.get(slots.size());
+            double r = scaleC * Math.sqrt(k);
+            if (r > 0.88 && resets < 6) {
+                scaleC *= 0.90;
+                k = 1;
+                slots.clear();
+                resets++;
+                continue;
+            }
+            double theta = k * GOLDEN_ANGLE + phaseOffset;
+            double[] uv = pointPlaneTransform(r * Math.cos(theta), r * Math.sin(theta), plane, profile);
+            k++;
+            if (!profile.isValidSpot(uv[0], uv[1], it.footprintRadius, 0.008)) continue;
+
+            boolean tooClose = false;
+            for (PatternSlot s : slots) {
+                if (Math.hypot(uv[0] - s.u, uv[1] - s.v) < (it.footprintRadius + s.rHint) * 0.88) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) continue;
+
+            int arm = (slots.size() % Math.max(3, symmetry)) + 1;
+            slots.add(new PatternSlot(
+                    slots.size(), uv[0], uv[1], uv[0], uv[1],
+                    it.heightTier, it.category, it.colorFamily,
+                    "Spiral Arm " + arm, arm, it.footprintRadius
+            ));
+        }
+
+        while (slots.size() < n) {
+            ItemSpec it = ordered.get(slots.size());
+            double theta = slots.size() * GOLDEN_ANGLE;
+            double r = 0.2 + 0.6 * ((slots.size() + 1.0) / (n + 1.0));
+            double[] uv = profile.clampToIsland(r * Math.cos(theta), r * Math.sin(theta), it.footprintRadius, 0.008);
+            slots.add(new PatternSlot(
+                    slots.size(), uv[0], uv[1], uv[0], uv[1],
+                    it.heightTier, it.category, it.colorFamily,
+                    "Spiral Outer", 1, it.footprintRadius
+            ));
+        }
+        return slots;
+    }
+
+    private static List<PatternSlot> generateHexLattice(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        int n = items.size();
+        double radSum = 0.0;
+        for (ItemSpec it : items) radSum += it.footprintRadius;
+        double avgR = radSum / Math.max(1, n);
+
+        double pitch = Math.max(0.32, avgR * 3.4);
+        double minPitch = Math.max(0.115, avgR * 1.95);
+        double rot = (symmetry % 6) * (Math.PI / 18.0);
+        double cosR = Math.cos(rot);
+        double sinR = Math.sin(rot);
+
+        List<double[]> bestNodes = new ArrayList<>();
+        List<double[]> lastNodes = new ArrayList<>();
+        while (pitch >= minPitch) {
+            List<double[]> nodes = new ArrayList<>();
+            int span = (int) Math.ceil(1.25 / pitch) + 2;
+            for (int q = -span; q <= span; q++) {
+                for (int s = -span; s <= span; s++) {
+                    double ax = pitch * (q + 0.5 * s);
+                    double ay = pitch * (Math.sqrt(3.0) * 0.5 * s);
+                    double rx = ax * cosR - ay * sinR;
+                    double ry = ax * sinR + ay * cosR;
+                    double[] uv = pointPlaneTransform(rx, ry, plane, profile);
+                    if (profile.isValidSpot(uv[0], uv[1], avgR * 0.9, 0.008)) {
+                        nodes.add(new double[] { uv[0], uv[1], q, s });
+                    }
+                }
+            }
+            lastNodes = nodes;
+            if (nodes.size() >= n) {
+                bestNodes = nodes;
+                break;
+            }
+            pitch *= 0.92;
+        }
+        if (bestNodes.size() < n) bestNodes = lastNodes;
+
+        bestNodes.sort((a, b) -> {
+            int qa = (int) a[2], sa = (int) a[3];
+            int qb = (int) b[2], sb = (int) b[3];
+            int ra = Math.max(Math.abs(qa), Math.max(Math.abs(sa), Math.abs(qa + sa)));
+            int rb = Math.max(Math.abs(qb), Math.max(Math.abs(sb), Math.abs(qb + sb)));
+            int cmp = Integer.compare(ra, rb);
+            if (cmp != 0) return cmp;
+            return Double.compare(Math.atan2(a[1], a[0]), Math.atan2(b[1], b[0]));
+        });
+
+        List<double[]> selected = bestNodes.subList(0, Math.min(n, bestNodes.size()));
+        List<double[]> axisNodes = new ArrayList<>();
+        List<double[]> cellNodes = new ArrayList<>();
+        for (double[] nd : selected) {
+            if (nd[2] == 0.0 || nd[3] == 0.0) axisNodes.add(nd);
+            else cellNodes.add(nd);
+        }
+        List<double[]> orderedNodes = new ArrayList<>(selected.size());
+        orderedNodes.addAll(axisNodes);
+        orderedNodes.addAll(cellNodes);
+
+        List<ItemSpec> structs = new ArrayList<>();
+        List<ItemSpec> floraRaw = new ArrayList<>();
+        for (ItemSpec it : items) {
+            if ("structure".equals(it.category) || "statue".equals(it.category) || "recreation".equals(it.category)) {
+                structs.add(it);
+            } else {
+                floraRaw.add(it);
+            }
+        }
+        List<ItemSpec> orderedItems = new ArrayList<>(n);
+        orderedItems.addAll(structs);
+        orderedItems.addAll(colorAlternatingOrder(floraRaw));
+
+        List<PatternSlot> slots = new ArrayList<>(n);
+        for (int idx = 0; idx < n; idx++) {
+            ItemSpec it = orderedItems.get(idx);
+            double u, v;
+            int hexRing;
+            String label;
+            if (idx < orderedNodes.size()) {
+                double[] nd = orderedNodes.get(idx);
+                u = nd[0];
+                v = nd[1];
+                int q = (int) nd[2], s = (int) nd[3];
+                hexRing = Math.max(Math.abs(q), Math.max(Math.abs(s), Math.abs(q + s)));
+                label = (q == 0 || s == 0) ? "Hex Axis" : ("Hex Shell " + hexRing);
+            } else {
+                double theta = idx * GOLDEN_ANGLE;
+                double[] uv = profile.clampToIsland(0.5 * Math.cos(theta), 0.5 * Math.sin(theta), it.footprintRadius, 0.008);
+                u = uv[0];
+                v = uv[1];
+                hexRing = 3;
+                label = "Hex Edge";
+            }
+            slots.add(new PatternSlot(
+                    idx, u, v, u, v,
+                    it.heightTier, it.category, it.colorFamily, label, hexRing, it.footprintRadius
+            ));
+        }
+        return slots;
+    }
+
+    private static List<PatternSlot> generateDiamondGrid(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        int n = items.size();
+        double radSum = 0.0;
+        for (ItemSpec it : items) radSum += it.footprintRadius;
+        double avgR = radSum / Math.max(1, n);
+
+        double pitch = Math.max(0.32, avgR * 3.4);
+        double minPitch = Math.max(0.115, avgR * 1.95);
+        List<double[]> bestNodes = new ArrayList<>();
+        List<double[]> lastNodes = new ArrayList<>();
+        while (pitch >= minPitch) {
+            List<double[]> nodes = new ArrayList<>();
+            int span = (int) Math.ceil(1.1 / pitch) + 1;
+            for (int gi = -span; gi <= span; gi++) {
+                for (int gj = -span; gj <= span; gj++) {
+                    double[] uv = pointPlaneTransform(gi * pitch, gj * pitch, plane, profile);
+                    if (profile.isValidSpot(uv[0], uv[1], avgR * 0.9, 0.008)) {
+                        nodes.add(new double[] { uv[0], uv[1], gi, gj });
+                    }
+                }
+            }
+            lastNodes = nodes;
+            if (nodes.size() >= n) {
+                bestNodes = nodes;
+                break;
+            }
+            pitch *= 0.92;
+        }
+        if (bestNodes.size() < n) bestNodes = lastNodes;
+
+        bestNodes.sort((a, b) -> {
+            int ma = Math.abs((int) a[2]) + Math.abs((int) a[3]);
+            int mb = Math.abs((int) b[2]) + Math.abs((int) b[3]);
+            int cmp = Integer.compare(ma, mb);
+            if (cmp != 0) return cmp;
+            int da = Math.abs(Math.abs((int) a[2]) - Math.abs((int) a[3]));
+            int db = Math.abs(Math.abs((int) b[2]) - Math.abs((int) b[3]));
+            cmp = Integer.compare(da, db);
+            if (cmp != 0) return cmp;
+            return Double.compare(Math.atan2(a[1], a[0]), Math.atan2(b[1], b[0]));
+        });
+
+        List<double[]> selected = bestNodes.subList(0, Math.min(n, bestNodes.size()));
+        List<double[]> avenueNodes = new ArrayList<>();
+        List<double[]> parterreNodes = new ArrayList<>();
+        for (double[] nd : selected) {
+            if (nd[2] == 0.0 || nd[3] == 0.0) avenueNodes.add(nd);
+            else parterreNodes.add(nd);
+        }
+        List<double[]> orderedNodes = new ArrayList<>(selected.size());
+        orderedNodes.addAll(avenueNodes);
+        orderedNodes.addAll(parterreNodes);
+
+        List<ItemSpec> avenueItems = new ArrayList<>();
+        List<ItemSpec> parterreItems = new ArrayList<>();
+        for (ItemSpec it : items) {
+            if ("structure".equals(it.category) || "recreation".equals(it.category) || "statue".equals(it.category)) {
+                avenueItems.add(it);
+            } else {
+                parterreItems.add(it);
+            }
+        }
+        parterreItems.sort(Comparator.comparingInt((ItemSpec it) -> it.heightTier)
+                .thenComparing(it -> it.colorFamily));
+        List<ItemSpec> orderedItems = new ArrayList<>(n);
+        orderedItems.addAll(avenueItems);
+        orderedItems.addAll(parterreItems);
+
+        List<PatternSlot> slots = new ArrayList<>(n);
+        for (int idx = 0; idx < n; idx++) {
+            ItemSpec it = orderedItems.get(idx);
+            double u, v;
+            int quad;
+            String label;
+            if (idx < orderedNodes.size()) {
+                double[] nd = orderedNodes.get(idx);
+                u = nd[0];
+                v = nd[1];
+                int gi = (int) nd[2], gj = (int) nd[3];
+                quad = (gi >= 0 ? 1 : 2) + (gj >= 0 ? 0 : 2);
+                label = (gi == 0 || gj == 0) ? "Central Avenue" : ("Parterre Q" + quad);
+            } else {
+                double theta = idx * GOLDEN_ANGLE;
+                double[] uv = profile.clampToIsland(0.55 * Math.cos(theta), 0.55 * Math.sin(theta), it.footprintRadius, 0.008);
+                u = uv[0];
+                v = uv[1];
+                quad = 1;
+                label = "Courtyard Rim";
+            }
+            slots.add(new PatternSlot(
+                    idx, u, v, u, v,
+                    it.heightTier, it.category, it.colorFamily, label, quad, it.footprintRadius
+            ));
+        }
+        return slots;
+    }
+
+    private static List<PatternSlot> generateStarRose(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        int n = items.size();
+        int kPts = Math.max(3, Math.min(10, symmetry));
+
+        List<ItemSpec> focal = new ArrayList<>();
+        List<ItemSpec> petalsRaw = new ArrayList<>();
+        for (ItemSpec it : items) {
+            if ("statue".equals(it.category) || "structure".equals(it.category)
+                    || "recreation".equals(it.category) || "tree".equals(it.category)) {
+                focal.add(it);
+            } else {
+                petalsRaw.add(it);
+            }
+        }
+        List<ItemSpec> orderedItems = new ArrayList<>(n);
+        orderedItems.addAll(focal);
+        orderedItems.addAll(colorAlternatingOrder(petalsRaw));
+
+        List<double[]> candidates = new ArrayList<>();
+        List<String> candLabels = new ArrayList<>();
+        double[] apexRads = new double[] { 0.76, 0.66, 0.56 };
+        for (int p = 0; p < kPts; p++) {
+            double theta = 2.0 * Math.PI * p / kPts - Math.PI / 2.0;
+            for (double rad : apexRads) {
+                double[] uv = pointPlaneTransform(rad * Math.cos(theta), rad * Math.sin(theta), plane, profile);
+                if (profile.isValidSpot(uv[0], uv[1], 0.065, 0.008)) {
+                    candidates.add(new double[] { uv[0], uv[1], p + 1 });
+                    candLabels.add("Star Apex " + (p + 1));
+                    break;
+                }
+            }
+        }
+
+        int remaining = Math.max(0, n - candidates.size());
+        int dense = Math.max(180, remaining * 10);
+        List<double[]> rosePts = new ArrayList<>();
+        List<String> roseLabels = new ArrayList<>();
+        for (int s = 0; s < dense; s++) {
+            double theta = 2.0 * Math.PI * s / dense - Math.PI / 2.0;
+            double r = 0.24 + 0.54 * Math.abs(Math.cos(0.5 * kPts * theta));
+            double[] uv = pointPlaneTransform(r * Math.cos(theta), r * Math.sin(theta), plane, profile);
+            if (profile.isValidSpot(uv[0], uv[1], 0.055, 0.008)) {
+                double normAng = ((theta + Math.PI / 2.0) % (2.0 * Math.PI) + 2.0 * Math.PI) % (2.0 * Math.PI);
+                int arm = (int) (normAng / (2.0 * Math.PI / kPts)) + 1;
+                rosePts.add(new double[] { uv[0], uv[1], arm });
+                roseLabels.add("Petal " + arm);
+            }
+        }
+
+        if (rosePts.size() < remaining * 2) {
+            for (int s = 0; s < dense; s++) {
+                double theta = 2.0 * Math.PI * s / dense;
+                double r = 0.18 + 0.34 * Math.abs(Math.sin(0.5 * kPts * theta));
+                double[] uv = pointPlaneTransform(r * Math.cos(theta), r * Math.sin(theta), plane, profile);
+                if (profile.isValidSpot(uv[0], uv[1], 0.055, 0.006)) {
+                    int arm = (s % kPts) + 1;
+                    rosePts.add(new double[] { uv[0], uv[1], arm });
+                    roseLabels.add("Inner Petal " + arm);
+                }
+            }
+        }
+
+        List<double[]> picked = new ArrayList<>(n);
+        List<String> pickedLabels = new ArrayList<>(n);
+        int takeApex = Math.min(n, candidates.size());
+        for (int i = 0; i < takeApex; i++) {
+            picked.add(candidates.get(i));
+            pickedLabels.add(candLabels.get(i));
+        }
+        int need = n - picked.size();
+        if (need > 0 && !rosePts.isEmpty()) {
+            for (int j = 0; j < need; j++) {
+                int idx = need > 1 ? (int) Math.round(j * (rosePts.size() - 1.0) / (need - 1.0)) : 0;
+                int safeIdx = Math.min(idx, rosePts.size() - 1);
+                picked.add(rosePts.get(safeIdx));
+                pickedLabels.add(roseLabels.get(safeIdx));
+            }
+        }
+
+        List<PatternSlot> slots = new ArrayList<>(n);
+        for (int idx = 0; idx < n; idx++) {
+            ItemSpec it = orderedItems.get(idx);
+            double u, v;
+            int arm;
+            String label;
+            if (idx < picked.size()) {
+                double[] pt = picked.get(idx);
+                u = pt[0];
+                v = pt[1];
+                arm = (int) pt[2];
+                label = pickedLabels.get(idx);
+            } else {
+                double theta = idx * GOLDEN_ANGLE;
+                double[] uv = profile.clampToIsland(0.55 * Math.cos(theta), 0.55 * Math.sin(theta), it.footprintRadius, 0.008);
+                u = uv[0];
+                v = uv[1];
+                arm = 1;
+                label = "Star Accent";
+            }
+            slots.add(new PatternSlot(
+                    idx, u, v, u, v,
+                    it.heightTier, it.category, it.colorFamily, label, arm, it.footprintRadius
+            ));
+        }
+        return slots;
+    }
+
+    private static double[] heartPoint(double t, double scale, String plane, IslandProfile profile) {
+        double sinT = Math.sin(t);
+        double hx = 16.0 * sinT * sinT * sinT;
+        double hy = -(13.0 * Math.cos(t) - 5.0 * Math.cos(2.0 * t) - 2.0 * Math.cos(3.0 * t) - Math.cos(4.0 * t));
+        double nx = (hx / 17.5) * scale;
+        double ny = ((hy + 2.2) / 17.5) * scale;
+        if ("island".equals(plane)) {
+            double ang = Math.PI / 4.0;
+            double u = (nx * Math.cos(ang) + ny * Math.sin(ang)) + 0.04;
+            double v = (-nx * Math.sin(ang) + ny * Math.cos(ang)) + 0.04;
+            return new double[] { u, v };
+        }
+        return screenUnitToIsland(nx, ny, profile, 0.88);
+    }
+
+    private static List<PatternSlot> generateHeart(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        int n = items.size();
+        List<ItemSpec> sorted = new ArrayList<>(items);
+        sorted.sort(Comparator.comparingInt((ItemSpec it) -> it.heightTier)
+                .thenComparingDouble(it -> it.footprintRadius));
+        List<ItemSpec> ordered = colorAlternatingOrder(sorted);
+
+        double[] scales = n > 16 ? new double[] { 0.86, 0.60, 0.36 }
+                : (n > 10 ? new double[] { 0.84, 0.54 } : new double[] { 0.78 });
+        double wSum = 0.0;
+        for (double s : scales) wSum += s;
+
+        int[] perShell = new int[scales.length];
+        int rem = n;
+        for (int i = 0; i < scales.length; i++) {
+            int cnt = (i == scales.length - 1) ? rem : Math.max(1, (int) Math.round(n * scales[i] / wSum));
+            cnt = Math.min(cnt, rem);
+            perShell[i] = cnt;
+            rem -= cnt;
+        }
+
+        List<double[]> shellPts = new ArrayList<>(n);
+        for (int sIdx = 0; sIdx < scales.length; sIdx++) {
+            int cnt = perShell[sIdx];
+            if (cnt <= 0) continue;
+            double sc = scales[sIdx];
+            int samples = 360;
+            List<double[]> raw = new ArrayList<>(samples);
+            List<double[]> valid = new ArrayList<>();
+            for (int i = 0; i < samples; i++) {
+                double[] pt = heartPoint(2.0 * Math.PI * i / samples, sc, plane, profile);
+                raw.add(pt);
+                if (profile.isValidSpot(pt[0], pt[1], 0.055, 0.008)) {
+                    valid.add(pt);
+                }
+            }
+            if (valid.isEmpty()) {
+                for (double[] pt : raw) {
+                    valid.add(profile.clampToIsland(pt[0], pt[1], 0.06, 0.008));
+                }
+            }
+            double[] arc = new double[valid.size()];
+            arc[0] = 0.0;
+            for (int i = 1; i < valid.size(); i++) {
+                arc[i] = arc[i - 1] + Math.hypot(valid.get(i)[0] - valid.get(i - 1)[0], valid.get(i)[1] - valid.get(i - 1)[1]);
+            }
+            double totalLen = Math.max(1e-6, arc[arc.length - 1]);
+            for (int j = 0; j < cnt; j++) {
+                double targetD = totalLen * (j + 0.5) / cnt;
+                int bestI = 0;
+                for (int i = 0; i < arc.length; i++) {
+                    if (arc[i] >= targetD) {
+                        bestI = i;
+                        break;
+                    }
+                }
+                double[] pt = valid.get(bestI);
+                shellPts.add(new double[] { pt[0], pt[1], sIdx + 1 });
+            }
+        }
+
+        List<PatternSlot> slots = new ArrayList<>(n);
+        for (int idx = 0; idx < n; idx++) {
+            ItemSpec it = ordered.get(idx);
+            double[] pt = shellPts.get(idx);
+            int sh = (int) pt[2];
+            slots.add(new PatternSlot(
+                    idx, pt[0], pt[1], pt[0], pt[1],
+                    it.heightTier, it.category, it.colorFamily,
+                    "Heart Shell " + sh, sh, it.footprintRadius
+            ));
+        }
+        return slots;
+    }
+
+    private static List<PatternSlot> generateThemedZones(
+            List<ItemSpec> items, IslandProfile profile, int symmetry, String plane) {
+        String[] zoneNames = new String[] {
+                "NE Orchard & Park",
+                "SW Moon Garden",
+                "NW Guardian Shrine",
+                "SE Lantern Walk"
+        };
+        Map<String, List<ItemSpec>> buckets = new LinkedHashMap<>();
+        for (String z : zoneNames) buckets.put(z, new ArrayList<>());
+
+        for (ItemSpec it : items) {
+            if ("tree".equals(it.category) || "recreation".equals(it.category)) {
+                buckets.get("NE Orchard & Park").add(it);
+            } else if ("nocturnal_flora".equals(it.category)
+                    || ("night".equals(it.weatherPool) && "seasonal".equals(it.category))) {
+                buckets.get("SW Moon Garden").add(it);
+            } else if ("statue".equals(it.category) || "day_flora".equals(it.category) || "snow_flora".equals(it.category)) {
+                buckets.get("NW Guardian Shrine").add(it);
+            } else {
+                buckets.get("SE Lantern Walk").add(it);
+            }
+        }
+
+        int maxPerZone = Math.max(8, (int) Math.ceil(items.size() * 0.55));
+        for (String z : zoneNames) {
+            List<ItemSpec> b = buckets.get(z);
+            while (b.size() > maxPerZone) {
+                String smallest = zoneNames[0];
+                for (String cand : zoneNames) {
+                    if (buckets.get(cand).size() < buckets.get(smallest).size()) smallest = cand;
+                }
+                buckets.get(smallest).add(b.remove(b.size() - 1));
+            }
+        }
+
+        Map<String, List<double[]>> zonePts = new HashMap<>();
+
+        List<double[]> nePts = new ArrayList<>();
+        for (int row = 0; row < 6; row++) {
+            for (int col = 0; col < 6; col++) {
+                double u = 0.05 + col * 0.14 + (row % 2 == 1 ? 0.07 : 0.0);
+                double v = -0.78 + row * 0.13;
+                if (profile.isValidSpot(u, v, 0.075, 0.01)) nePts.add(new double[] { u, v });
+            }
+        }
+        nePts.sort(Comparator.comparingDouble(p -> Math.hypot(p[0] - 0.22, p[1] + 0.52)));
+        zonePts.put("NE Orchard & Park", nePts);
+
+        List<double[]> swPts = new ArrayList<>();
+        for (double ringR : new double[] { 0.28, 0.48, 0.68 }) {
+            for (int step = 0; step < 14; step++) {
+                double theta = Math.PI * 0.55 + (Math.PI * 0.42) * (step / 13.0);
+                double u = -0.05 + ringR * Math.cos(theta);
+                double v = 0.05 + ringR * Math.sin(theta);
+                if (profile.isValidSpot(u, v, 0.06, 0.01)) swPts.add(new double[] { u, v });
+            }
+        }
+        zonePts.put("SW Moon Garden", swPts);
+
+        List<double[]> nwPts = new ArrayList<>();
+        for (double ringR : new double[] { 0.36, 0.54, 0.70 }) {
+            for (int step = 0; step < 16; step++) {
+                double theta = Math.PI * 0.85 + (Math.PI * 0.80) * (step / 15.0);
+                double u = profile.house.u + ringR * Math.cos(theta);
+                double v = profile.house.v + ringR * Math.sin(theta);
+                if (profile.isValidSpot(u, v, 0.065, 0.01)) nwPts.add(new double[] { u, v });
+            }
+        }
+        zonePts.put("NW Guardian Shrine", nwPts);
+
+        List<double[]> sePts = new ArrayList<>();
+        for (int row = 0; row < 6; row++) {
+            for (int col = 0; col < 6; col++) {
+                double u = 0.08 + col * 0.135;
+                double v = 0.08 + row * 0.135;
+                if (profile.isValidSpot(u, v, 0.06, 0.01)) sePts.add(new double[] { u, v });
+            }
+        }
+        sePts.sort(Comparator.comparingDouble((double[] p) -> Math.abs(p[0] - p[1]))
+                .thenComparingDouble(p -> p[0] + p[1]));
+        zonePts.put("SE Lantern Walk", sePts);
+
+        List<PatternSlot> slots = new ArrayList<>(items.size());
+        int slotId = 0;
+        for (int zIdx = 0; zIdx < zoneNames.length; zIdx++) {
+            String zName = zoneNames[zIdx];
+            List<double[]> pts = zonePts.get(zName);
+            List<ItemSpec> zItems = buckets.get(zName);
+            for (int j = 0; j < zItems.size(); j++) {
+                ItemSpec it = zItems.get(j);
+                double u, v;
+                if (j < pts.size()) {
+                    u = pts.get(j)[0];
+                    v = pts.get(j)[1];
+                } else {
+                    double theta = (slotId + 1) * GOLDEN_ANGLE;
+                    double[] uv = profile.clampToIsland(0.45 * Math.cos(theta), 0.45 * Math.sin(theta), it.footprintRadius, 0.008);
+                    u = uv[0];
+                    v = uv[1];
+                }
+                slots.add(new PatternSlot(
+                        slotId++, u, v, u, v,
+                        it.heightTier, it.category, it.colorFamily, zName, zIdx + 1, it.footprintRadius
+                ));
+            }
+        }
+        return slots;
+    }
+
+    public static List<double[]> relaxPositions(
+            List<double[]> coords,
+            List<double[]> anchors,
+            double[] radii,
+            IslandProfile profile,
+            double margin,
+            int maxIters) {
+        int n = coords.size();
+        if (n == 0) return Collections.emptyList();
+        double[][] pts = new double[n][2];
+        for (int i = 0; i < n; i++) {
+            pts[i][0] = coords.get(i)[0];
+            pts[i][1] = coords.get(i)[1];
+        }
+        double edgePad = Math.max(0.008, margin * 0.75);
+        int springCutoff = (int) (maxIters * 0.55);
+        CircleObstacle[] obstacles = new CircleObstacle[] { profile.house, profile.stash };
+
+        for (int it = 0; it < maxIters; it++) {
+            double spring = (it < springCutoff) ? 0.14 * (1.0 - (double) it / springCutoff) : 0.0;
+            double maxViolation = 0.0;
+
+            if (spring > 0.0) {
+                for (int i = 0; i < n; i++) {
+                    pts[i][0] += (anchors.get(i)[0] - pts[i][0]) * spring;
+                    pts[i][1] += (anchors.get(i)[1] - pts[i][1]) * spring;
+                }
+            }
+
+            for (int i = 0; i < n; i++) {
+                double ri = radii[i];
+                for (int j = i + 1; j < n; j++) {
+                    double dx = pts[j][0] - pts[i][0];
+                    double dy = pts[j][1] - pts[i][1];
+                    double d = Math.hypot(dx, dy);
+                    double minD = ri + radii[j] + margin;
+                    if (d < minD) {
+                        double overlap = minD - d;
+                        if (overlap > maxViolation) maxViolation = overlap;
+                        double ux, uy;
+                        if (d < 1e-9) {
+                            double ang = ((i * 37 + j * 17 + it) % 360) * (Math.PI / 180.0);
+                            ux = Math.cos(ang);
+                            uy = Math.sin(ang);
+                        } else {
+                            ux = dx / d;
+                            uy = dy / d;
+                        }
+                        double push = overlap * 0.54;
+                        pts[i][0] -= ux * push;
+                        pts[i][1] -= uy * push;
+                        pts[j][0] += ux * push;
+                        pts[j][1] += uy * push;
+                    }
+                }
+            }
+
+            for (int i = 0; i < n; i++) {
+                double ri = radii[i];
+                for (CircleObstacle obs : obstacles) {
+                    double dx = pts[i][0] - obs.u;
+                    double dy = pts[i][1] - obs.v;
+                    double d = Math.hypot(dx, dy);
+                    double minD = obs.effectiveR() + ri + margin;
+                    if (d < minD) {
+                        double overlap = minD - d;
+                        if (overlap > maxViolation) maxViolation = overlap;
+                        double ux, uy;
+                        if (d < 1e-9) {
+                            double ang = (i * GOLDEN_ANGLE) % (2.0 * Math.PI);
+                            ux = Math.cos(ang);
+                            uy = Math.sin(ang);
+                        } else {
+                            ux = dx / d;
+                            uy = dy / d;
+                        }
+                        pts[i][0] = obs.u + ux * (minD + 0.001);
+                        pts[i][1] = obs.v + uy * (minD + 0.001);
+                    }
+                }
+
+                double[] clamped = profile.clampToIsland(pts[i][0], pts[i][1], ri, edgePad);
+                if (Math.abs(clamped[0] - pts[i][0]) > 1e-9 || Math.abs(clamped[1] - pts[i][1]) > 1e-9) {
+                    maxViolation = Math.max(maxViolation, Math.hypot(clamped[0] - pts[i][0], clamped[1] - pts[i][1]));
+                    pts[i][0] = clamped[0];
+                    pts[i][1] = clamped[1];
+                }
+            }
+
+            if (maxViolation < 1e-5 && spring == 0.0) break;
+        }
+
+        List<double[]> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) out.add(new double[] { pts[i][0], pts[i][1] });
+        return out;
+    }
+
+    public static List<PatternSlot> generatePatternSlots(
+            List<ItemSpec> items, String pattern, IslandProfile profile, int symmetry, String plane) {
+        if (items == null || items.isEmpty()) return Collections.emptyList();
+        String normPlane = "screen".equals(plane) ? "screen" : "island";
+        List<PatternSlot> slots;
+        switch (pattern) {
+            case "concentric":
+                slots = generateConcentric(items, profile, symmetry, normPlane);
+                break;
+            case "phyllotaxis":
+                slots = generatePhyllotaxis(items, profile, symmetry, normPlane);
+                break;
+            case "hex-lattice":
+                slots = generateHexLattice(items, profile, symmetry, normPlane);
+                break;
+            case "diamond-grid":
+                slots = generateDiamondGrid(items, profile, symmetry, normPlane);
+                break;
+            case "star-rose":
+                slots = generateStarRose(items, profile, symmetry, normPlane);
+                break;
+            case "heart":
+                slots = generateHeart(items, profile, symmetry, normPlane);
+                break;
+            case "themed-zones":
+                slots = generateThemedZones(items, profile, symmetry, normPlane);
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown pattern: " + pattern);
+        }
+
+        int n = slots.size();
+        List<double[]> coords = new ArrayList<>(n);
+        List<double[]> anchors = new ArrayList<>(n);
+        double[] radii = new double[n];
+        for (int i = 0; i < n; i++) {
+            PatternSlot s = slots.get(i);
+            coords.add(new double[] { s.u, s.v });
+            anchors.add(new double[] { s.anchorU, s.anchorV });
+            radii[i] = s.rHint;
+        }
+        List<double[]> relaxed = relaxPositions(coords, anchors, radii, profile, 0.012, 420);
+        for (int i = 0; i < n; i++) {
+            slots.get(i).u = relaxed.get(i)[0];
+            slots.get(i).v = relaxed.get(i)[1];
+        }
+        return slots;
+    }
+
+    // -------------------------------------------------------------------------
+    // Exact O(N^3) Hungarian / Kuhn-Munkres Minimum-Cost Assignment
+    // -------------------------------------------------------------------------
+
+    public static final class HungarianResult {
+        public final int[] assignment;
+        public final double totalCost;
+
+        public HungarianResult(int[] assignment, double totalCost) {
+            this.assignment = assignment;
+            this.totalCost = totalCost;
+        }
+    }
+
+    public static HungarianResult hungarianMinCost(double[][] costMatrix) {
+        int nRows = costMatrix.length;
+        if (nRows == 0) return new HungarianResult(new int[0], 0.0);
+        int nCols = costMatrix[0].length;
+        if (nCols == 0) return new HungarianResult(new int[0], 0.0);
+
+        boolean transposed = false;
+        double[][] mat;
+        if (nRows > nCols) {
+            mat = new double[nCols][nRows];
+            for (int r = 0; r < nRows; r++) {
+                for (int c = 0; c < nCols; c++) {
+                    mat[c][r] = costMatrix[r][c];
+                }
+            }
+            int tmp = nRows;
+            nRows = nCols;
+            nCols = tmp;
+            transposed = true;
+        } else {
+            mat = new double[nRows][nCols];
+            for (int r = 0; r < nRows; r++) {
+                System.arraycopy(costMatrix[r], 0, mat[r], 0, nCols);
+            }
+        }
+
+        double minVal = Double.POSITIVE_INFINITY;
+        for (int r = 0; r < nRows; r++) {
+            for (int c = 0; c < nCols; c++) {
+                if (mat[r][c] < minVal) minVal = mat[r][c];
+            }
+        }
+        double shift = minVal < 0.0 ? -minVal : 0.0;
+
+        double[] u = new double[nRows + 1];
+        double[] v = new double[nCols + 1];
+        int[] p = new int[nCols + 1];
+        int[] way = new int[nCols + 1];
+        final double eps = 1e-9;
+
+        for (int i = 1; i <= nRows; i++) {
+            p[0] = i;
+            int j0 = 0;
+            double[] minv = new double[nCols + 1];
+            Arrays.fill(minv, Double.POSITIVE_INFINITY);
+            boolean[] used = new boolean[nCols + 1];
+
+            while (true) {
+                used[j0] = true;
+                int i0 = p[j0];
+                double delta = Double.POSITIVE_INFINITY;
+                int j1 = 0;
+                double[] rowI0 = mat[i0 - 1];
+                for (int j = 1; j <= nCols; j++) {
+                    if (!used[j]) {
+                        double cur = (rowI0[j - 1] + shift) - u[i0] - v[j];
+                        if (cur + eps < minv[j]) {
+                            minv[j] = cur;
+                            way[j] = j0;
+                        }
+                        if (minv[j] + eps < delta) {
+                            delta = minv[j];
+                            j1 = j;
+                        }
+                    }
+                }
+                if (Math.abs(delta) > eps) {
+                    for (int j = 0; j <= nCols; j++) {
+                        if (used[j]) {
+                            u[p[j]] += delta;
+                            v[j] -= delta;
+                        } else {
+                            minv[j] -= delta;
+                        }
+                    }
+                }
+                j0 = j1;
+                if (p[j0] == 0) break;
+            }
+            while (true) {
+                int j1 = way[j0];
+                p[j0] = p[j1];
+                j0 = j1;
+                if (j0 == 0) break;
+            }
+        }
+
+        if (!transposed) {
+            int[] rowToCol = new int[nRows];
+            Arrays.fill(rowToCol, -1);
+            for (int j = 1; j <= nCols; j++) {
+                if (p[j] > 0) rowToCol[p[j] - 1] = j - 1;
+            }
+            double total = 0.0;
+            for (int r = 0; r < nRows; r++) total += costMatrix[r][rowToCol[r]];
+            return new HungarianResult(rowToCol, total);
+        } else {
+            int origRows = nCols;
+            int[] rowToCol = new int[origRows];
+            Arrays.fill(rowToCol, -1);
+            for (int j = 1; j <= nCols; j++) {
+                if (p[j] > 0) rowToCol[j - 1] = p[j] - 1;
+            }
+            double total = 0.0;
+            for (int r = 0; r < origRows; r++) {
+                if (rowToCol[r] != -1) total += costMatrix[r][rowToCol[r]];
+            }
+            return new HungarianResult(rowToCol, total);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stash-Hazard Waypoint Routing & Seed-Safe Move Sequencer
+    // -------------------------------------------------------------------------
+
+    public static double pointToSegmentDistance(
+            double px, double py, double ax, double ay, double bx, double by) {
+        double vx = bx - ax;
+        double vy = by - ay;
+        double segLenSq = vx * vx + vy * vy;
+        if (segLenSq < 1e-12) return Math.hypot(px - ax, py - ay);
+        double t = Math.max(0.0, Math.min(1.0, ((px - ax) * vx + (py - ay) * vy) / segLenSq));
+        double cx = ax + t * vx;
+        double cy = ay + t * vy;
+        return Math.hypot(px - cx, py - cy);
+    }
+
+    private static double pathMinClearance(List<double[]> path, double su, double sv) {
+        double best = Double.POSITIVE_INFINITY;
+        for (int k = 0; k < path.size() - 1; k++) {
+            double d = pointToSegmentDistance(su, sv, path.get(k)[0], path.get(k)[1], path.get(k + 1)[0], path.get(k + 1)[1]);
+            if (d < best) best = d;
+        }
+        return best;
+    }
+
+    private static double pathLength(List<double[]> path) {
+        double sum = 0.0;
+        for (int k = 0; k < path.size() - 1; k++) {
+            sum += Math.hypot(path.get(k + 1)[0] - path.get(k)[0], path.get(k + 1)[1] - path.get(k)[1]);
+        }
+        return sum;
+    }
+
+    public static final class StashRoute {
+        public final List<double[]> waypointsIsland;
+        public final boolean detoured;
+
+        public StashRoute(List<double[]> waypointsIsland, boolean detoured) {
+            this.waypointsIsland = waypointsIsland;
+            this.detoured = detoured;
+        }
+    }
+
+    public static StashRoute routeAroundStash(
+            double[] pStart, double[] pEnd, double rItem, IslandProfile profile) {
+        double su = profile.stash.u;
+        double sv = profile.stash.v;
+        double safeR = profile.stash.effectiveR() + rItem + 0.015;
+
+        double d0 = pointToSegmentDistance(su, sv, pStart[0], pStart[1], pEnd[0], pEnd[1]);
+        if (d0 >= safeR) {
+            return new StashRoute(Arrays.asList(pStart, pEnd), false);
+        }
+
+        double dx = pEnd[0] - pStart[0];
+        double dy = pEnd[1] - pStart[1];
+        double segLen = Math.hypot(dx, dy);
+        if (segLen < 1e-6) {
+            return new StashRoute(Arrays.asList(pStart, pEnd), false);
+        }
+        double nx = -dy / segLen;
+        double ny = dx / segLen;
+
+        // 1. Clean 1-waypoint perpendicular dogleg on both sides of Stash
+        List<double[]> bestPath = null;
+        double bestScore = Double.POSITIVE_INFINITY;
+        for (double offset : new double[] { safeR + 0.055, safeR + 0.11, safeR + 0.18 }) {
+            for (double sign : new double[] { 1.0, -1.0 }) {
+                double[] wp = profile.clampToIsland(su + sign * nx * offset, sv + sign * ny * offset, rItem, 0.01);
+                List<double[]> cand = Arrays.asList(pStart, wp, pEnd);
+                if (pathMinClearance(cand, su, sv) >= safeR) {
+                    double housePen = profile.houseClearance(wp[0], wp[1], rItem) >= 0.0 ? 0.0 : 0.4;
+                    double score = pathLength(cand) + housePen;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        bestPath = cand;
+                    }
+                }
+            }
+            if (bestPath != null) {
+                return new StashRoute(bestPath, true);
+            }
+        }
+
+        // 2. Guaranteed-clear multi-waypoint circular tangent arc around Stash (steps <= 28 deg)
+        double angA = Math.atan2(pStart[1] - sv, pStart[0] - su);
+        double angB = Math.atan2(pEnd[1] - sv, pEnd[0] - su);
+        double arcR = (safeR + 0.014) / Math.cos(Math.toRadians(14.0));
+        double distA = Math.hypot(pStart[0] - su, pStart[1] - sv);
+        double distB = Math.hypot(pEnd[0] - su, pEnd[1] - sv);
+        double endpointFloor = Math.min(safeR, Math.min(distA, distB)) - 1e-6;
+
+        List<double[]> bestArc = null;
+        double bestArcScore = Double.POSITIVE_INFINITY;
+        for (double direction : new double[] { 1.0, -1.0 }) {
+            double diff = ((angB - angA) % (2.0 * Math.PI) + 2.0 * Math.PI) % (2.0 * Math.PI);
+            if (direction < 0) diff -= 2.0 * Math.PI;
+            int nSteps = Math.max(2, (int) Math.ceil(Math.abs(diff) / Math.toRadians(28.0)));
+
+            List<double[]> path = new ArrayList<>();
+            path.add(pStart);
+            if (distA < arcR + 0.01) {
+                path.add(new double[] { su + arcR * Math.cos(angA), sv + arcR * Math.sin(angA) });
+            }
+            for (int s = 1; s < nSteps; s++) {
+                double th = angA + diff * ((double) s / nSteps);
+                path.add(new double[] { su + arcR * Math.cos(th), sv + arcR * Math.sin(th) });
+            }
+            if (distB < arcR + 0.01) {
+                path.add(new double[] { su + arcR * Math.cos(angB), sv + arcR * Math.sin(angB) });
+            }
+            path.add(pEnd);
+
+            List<double[]> pruned = new ArrayList<>();
+            pruned.add(path.get(0));
+            int idx = 0;
+            while (idx < path.size() - 1) {
+                int nxt = path.size() - 1;
+                while (nxt > idx + 1) {
+                    double segD = pointToSegmentDistance(
+                            su, sv, path.get(idx)[0], path.get(idx)[1], path.get(nxt)[0], path.get(nxt)[1]);
+                    if (segD >= endpointFloor) break;
+                    nxt--;
+                }
+                pruned.add(path.get(nxt));
+                idx = nxt;
+            }
+
+            double oobPen = 0.0;
+            double centerBias = 0.0;
+            for (int k = 1; k < pruned.size() - 1; k++) {
+                double[] wp = pruned.get(k);
+                double sx = profile.islandToScreen(wp[0], wp[1])[0];
+                if (sx < 25.0 || sx > profile.width - 25.0) oobPen += 1.5;
+                centerBias += Math.hypot(wp[0], wp[1]) * 0.25;
+            }
+            double score = oobPen + pathLength(pruned) + centerBias;
+            if (score < bestArcScore) {
+                bestArcScore = score;
+                bestArc = pruned;
+            }
+        }
+        return new StashRoute(bestArc != null ? bestArc : Arrays.asList(pStart, pEnd), true);
+    }
+
+    private static double[] findStagingSpot(
+            int moverIdx, double moverR,
+            double[][] livePos, double[] radii,
+            List<double[]> avoidTargets, IslandProfile profile, double margin) {
+        double ou = livePos[moverIdx][0];
+        double ov = livePos[moverIdx][1];
+
+        List<double[]> candidates = new ArrayList<>();
+        for (double rad : new double[] { 0.16, 0.24, 0.34, 0.46, 0.60 }) {
+            for (int s = 0; s < 24; s++) {
+                double th = 2.0 * Math.PI * s / 24.0;
+                candidates.add(new double[] { ou + rad * Math.cos(th), ov + rad * Math.sin(th) });
+            }
+        }
+        for (int gi = -12; gi <= 12; gi++) {
+            for (int gj = -12; gj <= 12; gj++) {
+                candidates.add(new double[] { gi * 0.072, gj * 0.072 });
+            }
+        }
+
+        double[][] passes = new double[][] {
+                { 1, 1, margin },
+                { 1, 0, margin },
+                { 0, 1, margin },
+                { 0, 0, 0.004 },
+                { 0, 0, 0.001 }
+        };
+
+        for (double[] pass : passes) {
+            boolean checkTargets = pass[0] > 0.5;
+            boolean checkDrawer = pass[1] > 0.5;
+            double pad = pass[2];
+            double[] bestPt = null;
+            double bestScore = Double.POSITIVE_INFINITY;
+
+            for (double[] cand : candidates) {
+                double u = cand[0], v = cand[1];
+                if (!profile.isValidSpot(u, v, moverR, Math.max(0.004, pad))) continue;
+                if (checkDrawer && profile.inBottomDrawerZone(u, v)) continue;
+
+                boolean hitsLive = false;
+                for (int j = 0; j < livePos.length; j++) {
+                    if (j == moverIdx || livePos[j] == null) continue;
+                    if (Math.hypot(u - livePos[j][0], v - livePos[j][1]) < moverR + radii[j] + pad) {
+                        hitsLive = true;
+                        break;
+                    }
+                }
+                if (hitsLive) continue;
+
+                if (checkTargets) {
+                    boolean hitsTarget = false;
+                    for (double[] av : avoidTargets) {
+                        if (Math.hypot(u - av[0], v - av[1]) < moverR + av[2] + pad) {
+                            hitsTarget = true;
+                            break;
+                        }
+                    }
+                    if (hitsTarget) continue;
+                }
+
+                double stashD = profile.stashClearance(u, v, moverR);
+                double score = Math.hypot(u - ou, v - ov) + (stashD < 0.08 ? 0.25 : 0.0);
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestPt = cand;
+                }
+            }
+            if (bestPt != null) return bestPt;
+        }
+        throw new IllegalStateException("Island is too saturated to allocate a temporary collision-free nursery staging spot.");
+    }
+
+    private static boolean targetIsClear(
+            int i, double[][] targets, double[][] livePos, double[] radii, double liveMargin) {
+        double tu = targets[i][0], tv = targets[i][1];
+        double ri = radii[i];
+        for (int j = 0; j < livePos.length; j++) {
+            if (j == i || livePos[j] == null) continue;
+            if (Math.hypot(tu - livePos[j][0], tv - livePos[j][1]) < ri + radii[j] + liveMargin) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<Integer> blockersOf(
+            int i, double[][] targets, double[][] livePos, double[] radii, double liveMargin) {
+        double tu = targets[i][0], tv = targets[i][1];
+        double ri = radii[i];
+        List<Integer> res = new ArrayList<>();
+        for (int j = 0; j < livePos.length; j++) {
+            if (j == i || livePos[j] == null) continue;
+            if (Math.hypot(tu - livePos[j][0], tv - livePos[j][1]) < ri + radii[j] + liveMargin) {
+                res.add(j);
+            }
+        }
+        return res;
+    }
+
+    public static OptimizationPlan optimizeLayout(
+            List<PlacedItem> placedItems,
+            String pattern,
+            IslandProfile profile,
+            int symmetry,
+            String plane) {
+        if (placedItems == null || placedItems.isEmpty()) {
+            throw new IllegalArgumentException("No ornamentals provided to optimize.");
+        }
+        int n = placedItems.size();
+        List<ItemSpec> catItems = new ArrayList<>(n);
+        for (PlacedItem pi : placedItems) catItems.add(pi.item);
+
+        List<PatternSlot> slots = generatePatternSlots(catItems, pattern, profile, symmetry, plane);
+
+        double[][] costMatrix = new double[n][n];
+        double naiveDragPx = 0.0;
+        for (int i = 0; i < n; i++) {
+            PlacedItem pi = placedItems.get(i);
+            double[] startScreen = pi.placed
+                    ? profile.islandToScreen(pi.startU, pi.startV)
+                    : new double[] { profile.cx, profile.bottomDrawerY };
+            for (int j = 0; j < n; j++) {
+                PatternSlot sl = slots.get(j);
+                double[] endScreen = profile.islandToScreen(sl.u, sl.v);
+                double distPx = Math.hypot(endScreen[0] - startScreen[0], endScreen[1] - startScreen[1]);
+                if (i == j && pi.placed) naiveDragPx += distPx;
+
+                double tierPen = Math.abs(pi.item.heightTier - sl.expectedTier) * 260.0;
+                double catPen = pi.item.category.equals(sl.expectedCategory) ? 0.0 : 190.0;
+                double colorPen = pi.item.colorFamily.equals(sl.expectedColor) ? 0.0 : 55.0;
+                double radPen = Math.abs(pi.item.footprintRadius - sl.rHint) * 2200.0;
+                double drawerPen = profile.inBottomDrawerZone(sl.u, sl.v) ? 75.0 : 0.0;
+                double dragWeight = pi.placed ? 1.0 : 0.15;
+                costMatrix[i][j] = distPx * dragWeight + tierPen + catPen + colorPen + radPen + drawerPen;
+            }
+        }
+
+        HungarianResult hung = hungarianMinCost(costMatrix);
+        int[] assign = hung.assignment;
+
+        List<double[]> assignedCoords = new ArrayList<>(n);
+        List<double[]> assignedAnchors = new ArrayList<>(n);
+        double[] radii = new double[n];
+        for (int i = 0; i < n; i++) {
+            PatternSlot sl = slots.get(assign[i]);
+            assignedCoords.add(new double[] { sl.u, sl.v });
+            assignedAnchors.add(new double[] { sl.anchorU, sl.anchorV });
+            radii[i] = placedItems.get(i).item.footprintRadius;
+        }
+        List<double[]> polished = relaxPositions(assignedCoords, assignedAnchors, radii, profile, 0.012, 420);
+
+        double[][] targets = new double[n][2];
+        double[][] livePos = new double[n][];
+        double optimizedDirectPx = 0.0;
+        List<Double> finalRadii = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            PlacedItem pi = placedItems.get(i);
+            targets[i][0] = polished.get(i)[0];
+            targets[i][1] = polished.get(i)[1];
+            finalRadii.add(radii[i]);
+            if (pi.placed) {
+                livePos[i] = new double[] { pi.startU, pi.startV };
+                double[] ss = profile.islandToScreen(pi.startU, pi.startV);
+                double[] ts = profile.islandToScreen(targets[i][0], targets[i][1]);
+                optimizedDirectPx += Math.hypot(ts[0] - ss[0], ts[1] - ss[1]);
+            } else {
+                livePos[i] = null;
+            }
+        }
+
+        return sequenceMoves(placedItems, slots, assign, targets, livePos, radii, finalRadii, profile, naiveDragPx, optimizedDirectPx);
+    }
+
+    public static OptimizationPlan sequenceMovesDirect(
+            List<PlacedItem> placedItems,
+            List<double[]> exactTargets,
+            IslandProfile profile) {
+        int n = placedItems.size();
+        double[][] targets = new double[n][2];
+        double[][] livePos = new double[n][];
+        double[] radii = new double[n];
+        List<Double> finalRadii = new ArrayList<>(n);
+        List<PatternSlot> dummySlots = new ArrayList<>(n);
+        int[] assign = new int[n];
+        for (int i = 0; i < n; i++) {
+            PlacedItem pi = placedItems.get(i);
+            targets[i][0] = exactTargets.get(i)[0];
+            targets[i][1] = exactTargets.get(i)[1];
+            radii[i] = pi.item.footprintRadius;
+            finalRadii.add(radii[i]);
+            livePos[i] = pi.placed ? new double[] { pi.startU, pi.startV } : null;
+            dummySlots.add(new PatternSlot(i, targets[i][0], targets[i][1], targets[i][0], targets[i][1],
+                    pi.item.heightTier, pi.item.category, pi.item.colorFamily, "Custom", 1, radii[i]));
+            assign[i] = i;
+        }
+        return sequenceMoves(placedItems, dummySlots, assign, targets, livePos, radii, finalRadii, profile, 0.0, 0.0);
+    }
+
+    private static OptimizationPlan sequenceMoves(
+            List<PlacedItem> placedItems,
+            List<PatternSlot> slots,
+            int[] assign,
+            double[][] targets,
+            double[][] livePos,
+            double[] radii,
+            List<Double> finalRadii,
+            IslandProfile profile,
+            double naiveDragPx,
+            double optimizedDirectPx) {
+        int n = placedItems.size();
+        double liveMargin = 0.004;
+        boolean[] isStaged = new boolean[n];
+        Set<Integer> finished = new HashSet<>();
+        List<MoveStep> noOps = new ArrayList<>();
+        List<MoveStep> activeMoves = new ArrayList<>();
+
+        for (int i = 0; i < n; i++) {
+            if (livePos[i] != null) {
+                double tu = targets[i][0], tv = targets[i][1];
+                if (Math.hypot(livePos[i][0] - tu, livePos[i][1] - tv) <= 0.015
+                        && targetIsClear(i, targets, livePos, radii, liveMargin)) {
+                    double fu = livePos[i][0], fv = livePos[i][1];
+                    finished.add(i);
+                    livePos[i] = new double[] { tu, tv };
+                    double[] sc = profile.islandToScreen(tu, tv);
+                    noOps.add(new MoveStep(
+                            0, "NO_OP", placedItems.get(i).uid, placedItems.get(i).item.name,
+                            slots.get(assign[i]).zoneLabel, true, fu, fv, tu, tv,
+                            Collections.singletonList(new double[] { tu, tv }),
+                            Collections.singletonList(sc),
+                            0.0, false, false, true
+                    ));
+                }
+            }
+        }
+
+        int stepNum = 0;
+        int cyclesBroken = 0;
+        int stashDetours = 0;
+        int drawerPanWarnings = 0;
+        double totalDragPx = 0.0;
+        int maxIters = Math.max(30, n * 6 + 20);
+
+        for (int iter = 0; iter < maxIters && finished.size() < n; iter++) {
+            List<Integer> unfinished = new ArrayList<>();
+            List<Integer> ready = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                if (!finished.contains(i)) {
+                    unfinished.add(i);
+                    if (targetIsClear(i, targets, livePos, radii, liveMargin)) {
+                        ready.add(i);
+                    }
+                }
+            }
+
+            if (!ready.isEmpty()) {
+                Map<Integer, Integer> unblockCount = new HashMap<>();
+                for (int rIdx : ready) unblockCount.put(rIdx, 0);
+                for (int uIdx : unfinished) {
+                    for (int blk : blockersOf(uIdx, targets, livePos, radii, liveMargin)) {
+                        if (unblockCount.containsKey(blk)) {
+                            unblockCount.put(blk, unblockCount.get(blk) + 1);
+                        }
+                    }
+                }
+
+                int pick = ready.get(0);
+                for (int cand : ready) {
+                    if (compareReady(cand, pick, isStaged, unblockCount, livePos, targets) < 0) {
+                        pick = cand;
+                    }
+                }
+
+                PlacedItem rec = placedItems.get(pick);
+                PatternSlot sl = slots.get(assign[pick]);
+                double[] pos = livePos[pick];
+                double[] dest = targets[pick];
+                stepNum++;
+
+                if (pos == null) {
+                    double[] sc = profile.islandToScreen(dest[0], dest[1]);
+                    boolean panWarn = profile.inBottomDrawerZone(dest[0], dest[1]);
+                    if (panWarn) drawerPanWarnings++;
+                    activeMoves.add(new MoveStep(
+                            stepNum, "PLACE_FROM_INVENTORY", rec.uid, rec.item.name, sl.zoneLabel,
+                            false, 0.0, 0.0, dest[0], dest[1],
+                            Collections.singletonList(new double[] { dest[0], dest[1] }),
+                            Collections.singletonList(sc),
+                            0.0, false, panWarn, true
+                    ));
+                } else {
+                    StashRoute route = routeAroundStash(pos, dest, radii[pick], profile);
+                    List<double[]> wpScreen = new ArrayList<>(route.waypointsIsland.size());
+                    for (double[] wp : route.waypointsIsland) {
+                        wpScreen.add(profile.islandToScreen(wp[0], wp[1]));
+                    }
+                    double dragPx = pathLength(wpScreen);
+                    totalDragPx += dragPx;
+                    if (route.detoured) stashDetours++;
+                    boolean panWarn = false;
+                    for (double[] wp : route.waypointsIsland) {
+                        if (profile.inBottomDrawerZone(wp[0], wp[1])) {
+                            panWarn = true;
+                            break;
+                        }
+                    }
+                    if (panWarn) drawerPanWarnings++;
+                    String action = isStaged[pick] ? "UNSTAGE" : "DIRECT";
+                    activeMoves.add(new MoveStep(
+                            stepNum, action, rec.uid, rec.item.name, sl.zoneLabel,
+                            true, pos[0], pos[1], dest[0], dest[1],
+                            route.waypointsIsland, wpScreen, dragPx, route.detoured, panWarn, true
+                    ));
+                }
+
+                livePos[pick] = new double[] { dest[0], dest[1] };
+                isStaged[pick] = false;
+                finished.add(pick);
+            } else {
+                List<Integer> placedUnfinished = new ArrayList<>();
+                for (int uIdx : unfinished) {
+                    if (livePos[uIdx] != null) placedUnfinished.add(uIdx);
+                }
+                int mover;
+                if (placedUnfinished.isEmpty()) {
+                    List<Integer> blockers = new ArrayList<>();
+                    for (int uIdx : unfinished) {
+                        for (int b : blockersOf(uIdx, targets, livePos, radii, liveMargin)) {
+                            if (!blockers.contains(b)) blockers.add(b);
+                        }
+                    }
+                    if (blockers.isEmpty()) {
+                        throw new IllegalStateException("Move sequencer could not identify blocking item.");
+                    }
+                    mover = blockers.get(0);
+                    finished.remove(mover);
+                } else {
+                    Map<Integer, Integer> blockScores = new HashMap<>();
+                    for (int idx : placedUnfinished) blockScores.put(idx, 0);
+                    for (int uIdx : unfinished) {
+                        for (int b : blockersOf(uIdx, targets, livePos, radii, liveMargin)) {
+                            if (blockScores.containsKey(b)) blockScores.put(b, blockScores.get(b) + 1);
+                        }
+                    }
+                    List<Integer> pool = new ArrayList<>();
+                    for (int idx : placedUnfinished) {
+                        if (!isStaged[idx]) pool.add(idx);
+                    }
+                    if (pool.isEmpty()) pool = placedUnfinished;
+
+                    mover = pool.get(0);
+                    for (int cand : pool) {
+                        int scCand = blockScores.get(cand);
+                        int scBest = blockScores.get(mover);
+                        if (scCand > scBest || (scCand == scBest && radii[cand] < radii[mover])) {
+                            mover = cand;
+                        }
+                    }
+                }
+
+                List<double[]> avoidTargets = new ArrayList<>();
+                for (int uIdx : unfinished) {
+                    if (uIdx != mover) {
+                        avoidTargets.add(new double[] { targets[uIdx][0], targets[uIdx][1], radii[uIdx] });
+                    }
+                }
+                double[] stagingSpot = findStagingSpot(
+                        mover, radii[mover], livePos, radii, avoidTargets, profile, Math.max(0.008, liveMargin * 2.0));
+                double[] pos = livePos[mover];
+                StashRoute route = routeAroundStash(pos, stagingSpot, radii[mover], profile);
+                List<double[]> wpScreen = new ArrayList<>(route.waypointsIsland.size());
+                for (double[] wp : route.waypointsIsland) {
+                    wpScreen.add(profile.islandToScreen(wp[0], wp[1]));
+                }
+                double dragPx = pathLength(wpScreen);
+                totalDragPx += dragPx;
+                cyclesBroken++;
+                if (route.detoured) stashDetours++;
+                boolean panWarn = false;
+                for (double[] wp : route.waypointsIsland) {
+                    if (profile.inBottomDrawerZone(wp[0], wp[1])) {
+                        panWarn = true;
+                        break;
+                    }
+                }
+                if (panWarn) drawerPanWarnings++;
+                stepNum++;
+                PlacedItem rec = placedItems.get(mover);
+                activeMoves.add(new MoveStep(
+                        stepNum, "STAGE", rec.uid, rec.item.name, "Temporary Nursery Spot",
+                        true, pos[0], pos[1], stagingSpot[0], stagingSpot[1],
+                        route.waypointsIsland, wpScreen, dragPx, route.detoured, panWarn, true
+                ));
+                livePos[mover] = stagingSpot;
+                isStaged[mover] = true;
+            }
+        }
+
+        if (finished.size() != n) {
+            throw new IllegalStateException("Move sequencer did not converge (" + finished.size() + "/" + n + ")");
+        }
+
+        double pctSaved = naiveDragPx > 1.0 ? Math.round(1000.0 * (naiveDragPx - optimizedDirectPx) / naiveDragPx) / 10.0 : 0.0;
+        List<double[]> finalTargets = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) finalTargets.add(new double[] { targets[i][0], targets[i][1] });
+
+        return new OptimizationPlan(
+                activeMoves, noOps, finalTargets, finalRadii,
+                n, cyclesBroken, stashDetours, drawerPanWarnings,
+                Math.round(totalDragPx * 10.0) / 10.0, pctSaved, 0
+        );
+    }
+
+    private static int compareReady(
+            int a, int b, boolean[] isStaged, Map<Integer, Integer> unblockCount,
+            double[][] livePos, double[][] targets) {
+        int sa = isStaged[a] ? 0 : 1;
+        int sb = isStaged[b] ? 0 : 1;
+        if (sa != sb) return Integer.compare(sa, sb);
+        int ua = -unblockCount.getOrDefault(a, 0);
+        int ub = -unblockCount.getOrDefault(b, 0);
+        if (ua != ub) return Integer.compare(ua, ub);
+        int pa = livePos[a] != null ? 0 : 1;
+        int pb = livePos[b] != null ? 0 : 1;
+        if (pa != pb) return Integer.compare(pa, pb);
+        double da = livePos[a] != null ? Math.hypot(livePos[a][0] - targets[a][0], livePos[a][1] - targets[a][1]) : 0.0;
+        double db = livePos[b] != null ? Math.hypot(livePos[b][0] - targets[b][0], livePos[b][1] - targets[b][1]) : 0.0;
+        return Double.compare(da, db);
+    }
+
+    // -------------------------------------------------------------------------
+    // Computer Vision Frame Scanner (Zero Android/Bitmap Dependencies)
+    // -------------------------------------------------------------------------
+
+    public static final class DetectedDrawerSlot {
+        public final int slotIdx;
+        public final double screenX;
+        public final double screenY;
+        public final String colorFamily;
+        public final double confidence;
+
+        public DetectedDrawerSlot(int slotIdx, double screenX, double screenY, String colorFamily, double confidence) {
+            this.slotIdx = slotIdx;
+            this.screenX = screenX;
+            this.screenY = screenY;
+            this.colorFamily = colorFamily;
+            this.confidence = confidence;
+        }
+    }
+
+    public static final class DetectedIslandItem {
+        public final double screenX;
+        public final double screenY;
+        public final double u;
+        public final double v;
+        public final String colorFamily;
+        public final double footprintRadius;
+        public final int pixelArea;
+
+        public DetectedIslandItem(
+                double screenX, double screenY, double u, double v,
+                String colorFamily, double footprintRadius, int pixelArea) {
+            this.screenX = screenX;
+            this.screenY = screenY;
+            this.u = u;
+            this.v = v;
+            this.colorFamily = colorFamily;
+            this.footprintRadius = footprintRadius;
+            this.pixelArea = pixelArea;
+        }
+    }
+
+    public static final class VisionScanResult {
+        public final IslandProfile calibratedProfile;
+        public final boolean houseCalibrated;
+        public final List<DetectedIslandItem> islandItems;
+        public final List<DetectedDrawerSlot> drawerSlots;
+
+        public VisionScanResult(
+                IslandProfile calibratedProfile, boolean houseCalibrated,
+                List<DetectedIslandItem> islandItems, List<DetectedDrawerSlot> drawerSlots) {
+            this.calibratedProfile = calibratedProfile;
+            this.houseCalibrated = houseCalibrated;
+            this.islandItems = islandItems;
+            this.drawerSlots = drawerSlots;
+        }
+    }
+
+    public static final class GreenBadgeHit {
+        public final double screenX;
+        public final double screenY;
+        public final int clusterPixels;
+
+        public GreenBadgeHit(double screenX, double screenY, int clusterPixels) {
+            this.screenX = screenX;
+            this.screenY = screenY;
+            this.clusterPixels = clusterPixels;
+        }
+    }
+
+    public static String classifyRgbFamily(double r, double g, double b) {
+        double mx = Math.max(r, Math.max(g, b));
+        double mn = Math.min(r, Math.min(g, b));
+        double sat = (mx - mn) / Math.max(1.0, mx);
+        if (mx > 205.0 && sat < 0.22) return "ivory";
+        if (sat < 0.18) return "stone";
+        if (r >= g && r >= b) {
+            if (g > 175.0 && b < 110.0) return "gold";
+            if (g > 110.0 && b < 95.0) return r > 185.0 ? "amber" : "wood";
+            if (b > 120.0) return "violet";
+            return "crimson";
+        }
+        if (g >= r && g >= b) {
+            if (b > 145.0) return "cyan";
+            return "emerald";
+        }
+        if (r > 125.0) return "violet";
+        return "cyan";
+    }
+
+    public static int[] downsampleArgb(int[] fullArgb, int origW, int origH, int ds) {
+        int step = Math.max(1, ds);
+        int dsW = (origW + step - 1) / step;
+        int dsH = (origH + step - 1) / step;
+        int[] out = new int[dsW * dsH];
+        int oy = 0;
+        for (int y = 0; y < origH; y += step) {
+            int ox = 0;
+            int rowBase = y * origW;
+            int outBase = oy * dsW;
+            for (int x = 0; x < origW; x += step) {
+                out[outBase + ox] = fullArgb[rowBase + x];
+                ox++;
+            }
+            oy++;
+        }
+        return out;
+    }
+
+    public static GreenBadgeHit findGreenPlayBadge(int[] fullArgb, int origW, int origH, int ds) {
+        int step = Math.max(1, ds);
+        int dsW = (origW + step - 1) / step;
+        int dsH = (origH + step - 1) / step;
+        return findGreenPlayBadgeDownsampled(downsampleArgb(fullArgb, origW, origH, step), dsW, dsH, origW, origH, step);
+    }
+
+    public static GreenBadgeHit findGreenPlayBadgeDownsampled(
+            int[] dsArgb, int dsW, int dsH, int origW, int origH, int ds) {
+        int xMin = Math.max(0, (int) ((origW * 0.58) / ds));
+        int xMax = Math.min(dsW, (int) ((origW * 0.96) / ds));
+        int yMin = Math.max(0, (int) ((origH * 0.12) / ds));
+        int yMax = Math.min(dsH, (int) ((origH * 0.65) / ds));
+
+        boolean[] mask = new boolean[dsW * dsH];
+        List<Integer> greenIdx = new ArrayList<>();
+        for (int dy = yMin; dy < yMax; dy++) {
+            int row = dy * dsW;
+            for (int dx = xMin; dx < xMax; dx++) {
+                int c = dsArgb[row + dx];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                if (g >= 145 && (g - r) >= 40 && (g - b) >= 35) {
+                    int idx = row + dx;
+                    mask[idx] = true;
+                    greenIdx.add(idx);
+                }
+            }
+        }
+        if (greenIdx.size() < 6) return null;
+
+        // 4-connected largest vibrant-green cluster to resist scattered green text
+        boolean[] visited = new boolean[dsW * dsH];
+        int bestCount = 0;
+        double bestCx = 0.0, bestCy = 0.0;
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        for (int seed : greenIdx) {
+            if (visited[seed]) continue;
+            visited[seed] = true;
+            q.clear();
+            q.add(seed);
+            int cnt = 0;
+            double sumX = 0.0, sumY = 0.0;
+            while (!q.isEmpty()) {
+                int cur = q.poll();
+                int cx = cur % dsW;
+                int cy = cur / dsW;
+                cnt++;
+                sumX += cx;
+                sumY += cy;
+                if (cx + 1 < xMax && mask[cur + 1] && !visited[cur + 1]) {
+                    visited[cur + 1] = true;
+                    q.add(cur + 1);
+                }
+                if (cx - 1 >= xMin && mask[cur - 1] && !visited[cur - 1]) {
+                    visited[cur - 1] = true;
+                    q.add(cur - 1);
+                }
+                if (cy + 1 < yMax && mask[cur + dsW] && !visited[cur + dsW]) {
+                    visited[cur + dsW] = true;
+                    q.add(cur + dsW);
+                }
+                if (cy - 1 >= yMin && mask[cur - dsW] && !visited[cur - dsW]) {
+                    visited[cur - dsW] = true;
+                    q.add(cur - dsW);
+                }
+            }
+            if (cnt > bestCount) {
+                bestCount = cnt;
+                bestCx = (sumX / cnt) * ds;
+                bestCy = (sumY / cnt) * ds;
+            }
+        }
+        if (bestCount < 6) return null;
+        return new GreenBadgeHit(bestCx, bestCy, bestCount);
+    }
+
+    public static double[] detectMushroomHouseDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile) {
+        int xMin = Math.max(0, (int) ((profile.width * 0.18) / ds));
+        int xMax = Math.min(dsW, (int) ((profile.width * 0.82) / ds));
+        int yMin = Math.max(0, (int) (profile.topHeaderY / ds));
+        int yMax = Math.min(dsH, (int) ((profile.bottomDrawerY * 0.85) / ds));
+
+        double sumX = 0.0, sumY = 0.0;
+        int count = 0;
+        for (int dy = yMin; dy < yMax; dy++) {
+            int row = dy * dsW;
+            double sy = dy * ds;
+            for (int dx = xMin; dx < xMax; dx++) {
+                int c = dsArgb[row + dx];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                if (r >= 165 && (r - Math.max(g, b)) >= 58 && g < 120) {
+                    double sx = dx * ds;
+                    double[] uv = profile.screenToIsland(sx, sy);
+                    if (profile.superellipseNorm(uv[0], uv[1]) <= profile.islandRadius) {
+                        sumX += dx;
+                        sumY += dy;
+                        count++;
+                    }
+                }
+            }
+        }
+        if (count < 8) return null;
+        double cx = (sumX / count) * ds;
+        double cy = (sumY / count) * ds;
+        return profile.screenToIsland(cx, cy);
+    }
+
+    public static List<DetectedDrawerSlot> detectDrawerSlotsDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int numCols) {
+        int drawerTop = (int) profile.bottomDrawerY;
+        int drawerH = Math.max(120, profile.height - drawerTop);
+        int bandY1 = Math.max(0, (int) ((drawerTop + drawerH * 0.18) / ds));
+        int bandY2 = Math.min(dsH, (int) ((drawerTop + drawerH * 0.72) / ds));
+        int trayX1 = Math.max(0, (int) ((profile.width * 0.08) / ds));
+        int trayX2 = Math.min(dsW, (int) ((profile.width * 0.92) / ds));
+        int cellW = Math.max(4, (trayX2 - trayX1) / Math.max(1, numCols));
+
+        List<DetectedDrawerSlot> slots = new ArrayList<>();
+        for (int idx = 0; idx < numCols; idx++) {
+            int cx1 = trayX1 + idx * cellW + Math.max(1, cellW / 8);
+            int cx2 = trayX1 + (idx + 1) * cellW - Math.max(1, cellW / 8);
+            int cy1 = bandY1;
+            int cy2 = bandY2;
+            if (cx2 <= cx1 + 2 || cy2 <= cy1 + 2) continue;
+
+            int borderCount = (cx2 - cx1) * 2;
+            int[] br = new int[borderCount];
+            int[] bg = new int[borderCount];
+            int[] bb = new int[borderCount];
+            int bi = 0;
+            for (int x = cx1; x < cx2; x++) {
+                int cTop = dsArgb[cy1 * dsW + x];
+                br[bi] = (cTop >> 16) & 0xFF;
+                bg[bi] = (cTop >> 8) & 0xFF;
+                bb[bi] = cTop & 0xFF;
+                bi++;
+                int cBot = dsArgb[(cy2 - 1) * dsW + x];
+                br[bi] = (cBot >> 16) & 0xFF;
+                bg[bi] = (cBot >> 8) & 0xFF;
+                bb[bi] = cBot & 0xFF;
+                bi++;
+            }
+            Arrays.sort(br);
+            Arrays.sort(bg);
+            Arrays.sort(bb);
+            int mid = borderCount / 2;
+            int bgR = br[mid], bgG = bg[mid], bgB = bb[mid];
+
+            double fgR = 0.0, fgG = 0.0, fgB = 0.0;
+            int fgCnt = 0;
+            int total = 0;
+            double distSum = 0.0;
+            for (int y = cy1 + 1; y < cy2 - 1; y++) {
+                int row = y * dsW;
+                for (int x = cx1 + 1; x < cx2 - 1; x++) {
+                    int c = dsArgb[row + x];
+                    int r = (c >> 16) & 0xFF;
+                    int g = (c >> 8) & 0xFF;
+                    int b = c & 0xFF;
+                    double d = Math.sqrt((r - bgR) * (r - bgR) + (g - bgG) * (g - bgG) + (b - bgB) * (b - bgB));
+                    distSum += d;
+                    total++;
+                    if (d > 38.0) {
+                        fgCnt++;
+                        fgR += r;
+                        fgG += g;
+                        fgB += b;
+                    }
+                }
+            }
+            if (total == 0) continue;
+            double fgRatio = (double) fgCnt / total;
+            double meanDist = distSum / total;
+            if (fgRatio >= 0.09 && meanDist >= 12.0) {
+                String colFam = classifyRgbFamily(
+                        fgR / Math.max(1, fgCnt), fgG / Math.max(1, fgCnt), fgB / Math.max(1, fgCnt));
+                double sx = ((cx1 + cx2) * 0.5) * ds;
+                double sy = ((cy1 + cy2) * 0.5) * ds;
+                slots.add(new DetectedDrawerSlot(idx, sx, sy, colFam, Math.min(1.0, fgRatio * 2.5)));
+            }
+        }
+        return slots;
+    }
+
+    public static List<DetectedIslandItem> detectPlacedIslandBlobsDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int maxItems) {
+        int x1 = Math.max(0, (int) ((profile.cx - profile.sx * 1.42) / ds));
+        int x2 = Math.min(dsW, (int) ((profile.cx + profile.sx * 1.42) / ds));
+        int y1 = Math.max(0, (int) ((profile.cy - profile.sy * 1.42) / ds));
+        int y2 = Math.min(dsH, (int) (Math.min(profile.bottomDrawerY - 8.0, profile.cy + profile.sy * 1.42) / ds));
+
+        boolean[] validMask = new boolean[dsW * dsH];
+        int[] rSamples = new int[Math.max(16, (x2 - x1) * (y2 - y1) / 2 + 16)];
+        int[] gSamples = new int[rSamples.length];
+        int[] bSamples = new int[rSamples.length];
+        int sampleCount = 0;
+
+        for (int dy = y1; dy < y2; dy++) {
+            double sy = dy * ds;
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx++) {
+                double sx = dx * ds;
+                double[] uv = profile.screenToIsland(sx, sy);
+                if (!profile.isValidSpot(uv[0], uv[1], 0.02, 0.01)) continue;
+                int idx = row + dx;
+                validMask[idx] = true;
+                if (((dx + dy) & 1) == 0 && sampleCount < rSamples.length) {
+                    int c = dsArgb[idx];
+                    rSamples[sampleCount] = (c >> 16) & 0xFF;
+                    gSamples[sampleCount] = (c >> 8) & 0xFF;
+                    bSamples[sampleCount] = c & 0xFF;
+                    sampleCount++;
+                }
+            }
+        }
+        if (sampleCount < 20) return Collections.emptyList();
+
+        Arrays.sort(rSamples, 0, sampleCount);
+        Arrays.sort(gSamples, 0, sampleCount);
+        Arrays.sort(bSamples, 0, sampleCount);
+        int mid = sampleCount / 2;
+        int gr = rSamples[mid], gg = gSamples[mid], gb = bSamples[mid];
+
+        boolean[] fgMask = new boolean[dsW * dsH];
+        List<Integer> fgPts = new ArrayList<>();
+        for (int dy = y1; dy < y2; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx++) {
+                int idx = row + dx;
+                if (!validMask[idx]) continue;
+                int c = dsArgb[idx];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                double d = Math.sqrt((r - gr) * (r - gr) + (g - gg) * (g - gg) + (b - gb) * (b - gb));
+                if (d > 52.0) {
+                    fgMask[idx] = true;
+                    fgPts.add(idx);
+                }
+            }
+        }
+
+        boolean[] visited = new boolean[dsW * dsH];
+        List<DetectedIslandItem> blobs = new ArrayList<>();
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        for (int seed : fgPts) {
+            if (visited[seed]) continue;
+            visited[seed] = true;
+            q.clear();
+            q.add(seed);
+            int compCount = 0;
+            double sumX = 0.0, sumY = 0.0;
+            double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+            while (!q.isEmpty()) {
+                int cur = q.poll();
+                int cx = cur % dsW;
+                int cy = cur / dsW;
+                int c = dsArgb[cur];
+                compCount++;
+                sumX += cx;
+                sumY += cy;
+                sumR += (c >> 16) & 0xFF;
+                sumG += (c >> 8) & 0xFF;
+                sumB += c & 0xFF;
+
+                if (cx + 1 < x2 && fgMask[cur + 1] && !visited[cur + 1]) {
+                    visited[cur + 1] = true;
+                    q.add(cur + 1);
+                }
+                if (cx - 1 >= x1 && fgMask[cur - 1] && !visited[cur - 1]) {
+                    visited[cur - 1] = true;
+                    q.add(cur - 1);
+                }
+                if (cy + 1 < y2 && fgMask[cur + dsW] && !visited[cur + dsW]) {
+                    visited[cur + dsW] = true;
+                    q.add(cur + dsW);
+                }
+                if (cy - 1 >= y1 && fgMask[cur - dsW] && !visited[cur - dsW]) {
+                    visited[cur - dsW] = true;
+                    q.add(cur - dsW);
+                }
+            }
+            if (compCount < 4) continue;
+            double meanX = (sumX / compCount) * ds;
+            double meanY = (sumY / compCount) * ds;
+            double[] uv = profile.screenToIsland(meanX, meanY);
+            String colFam = classifyRgbFamily(sumR / compCount, sumG / compCount, sumB / compCount);
+            double estRad = Math.max(0.055, Math.min(0.105, 0.048 + Math.sqrt(compCount) * 0.0045));
+            blobs.add(new DetectedIslandItem(meanX, meanY, uv[0], uv[1], colFam, estRad, compCount));
+        }
+
+        blobs.sort((a, b) -> Integer.compare(b.pixelArea, a.pixelArea));
+        if (blobs.size() > maxItems) {
+            return new ArrayList<>(blobs.subList(0, maxItems));
+        }
+        return blobs;
+    }
+
+    public static VisionScanResult scanDownsampledArgb(
+            int[] dsArgb, int dsW, int dsH, int ds,
+            IslandProfile baseProfile, boolean scanIsland, boolean scanDrawer) {
+        IslandProfile calibrated = baseProfile.copy();
+        double[] houseUv = detectMushroomHouseDownsampled(dsArgb, dsW, dsH, ds, calibrated);
+        boolean houseCal = false;
+        if (houseUv != null) {
+            calibrated.house = new CircleObstacle(houseUv[0], houseUv[1], calibrated.house.r, calibrated.house.buffer);
+            houseCal = true;
+        }
+        List<DetectedIslandItem> island = scanIsland
+                ? detectPlacedIslandBlobsDownsampled(dsArgb, dsW, dsH, ds, calibrated, 45)
+                : Collections.emptyList();
+        List<DetectedDrawerSlot> drawer = scanDrawer
+                ? detectDrawerSlotsDownsampled(dsArgb, dsW, dsH, ds, calibrated, 5)
+                : Collections.emptyList();
+        return new VisionScanResult(calibrated, houseCal, island, drawer);
+    }
+
+    public static VisionScanResult scanArgbFrame(
+            int[] fullArgb, int origW, int origH, int ds,
+            IslandProfile baseProfile, boolean scanIsland, boolean scanDrawer) {
+        int step = Math.max(1, ds);
+        int dsW = (origW + step - 1) / step;
+        int dsH = (origH + step - 1) / step;
+        int[] dsBuf = downsampleArgb(fullArgb, origW, origH, step);
+        return scanDownsampledArgb(dsBuf, dsW, dsH, step, baseProfile, scanIsland, scanDrawer);
+    }
+
+    public static ItemSpec syntheticVisionItem(int idx, String colorFamily, double footprintRadius, boolean isPlaced) {
+        return new ItemSpec(
+                "owned_" + (isPlaced ? "island_" : "drawer_") + idx,
+                "Owned " + colorFamily + " #" + idx,
+                isPlaced ? "day_flora" : "statue",
+                "day",
+                footprintRadius,
+                footprintRadius >= 0.08 ? 2 : 1,
+                colorFamily,
+                true // Conservatively protect every owned item from seed reversion
+        );
+    }
+}

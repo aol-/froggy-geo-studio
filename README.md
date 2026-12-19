@@ -1,8 +1,25 @@
 # Froggy Geo Studio (`froggy-geo-studio`)
 
-Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place drag choreographer, Stash-hazard waypoint router, daily weather-shop token planner, and offline HTML5 Touch Studio for Google's ***Froggy's World*** weather mini-game — engineered specifically to run natively inside the **Pixel 11 Pro's Android Linux Terminal** (Android Virtualization Framework Debian VM), Termux, or desktop Linux.
+1-Tap **Native Android App (`.apk`)** & pure Python 3 CLI/Web Studio for Google's ***Froggy's World*** weather mini-game — featuring an isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place drag choreographer, Stash-hazard waypoint router, seed-safe nursery cycle-breaking sequencer, and daily weather-shop token planner.
 
-**Zero mandatory external dependencies** — runs directly on stock Python 3 standard library out of the box.
+---
+
+## Easiest Option: 1-Tap Native Pixel App (`v2.0.0` APK — Recommended!)
+
+**Zero Android Terminal commands. Zero Wireless Debugging. Zero ports, IPs, Split Screen, or QR codes.**
+
+1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.0.0.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.0.0.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
+2. Open **Froggy Geo Studio** and complete the guided **3-button one-time Accessibility setup** right inside the app (unlocks Android's sideloaded *Restricted setting* lock once).
+3. Pick any of the **7 geometric patterns** (`Concentric Mandala`, `Golden Fibonacci Spiral`, `Hexagonal Honeycomb`, `French Courtyard Diamond`, `Star & Polar Rose`, `Nested Heart`, or `4-Quadrant Themed Zones`) and tap **`▶ AUTO-OPEN FROGGY'S WORLD & ORGANIZE MY ITEMS`**.
+4. The app automatically launches Google Weather → taps Froggy's World's Play button → opens the placement grid → detects your owned island & inventory drawer ornamentals → executes seed-safe 3-stage hold-and-glide drags around Stash!
+5. **Instant Emergency Stop:** Swipe Home anytime or tap **`STOP AUTOPILOT`** in your notification bar to halt immediately. 100% offline on-device with zero network permissions.
+
+### Building the Android APK from Source
+```bash
+cd android-app
+./build_apk.sh
+```
+The self-contained zero-sudo script caches portable OpenJDK 17 + Android SDK 34 (`build-tools;34.0.0`), runs the pure-JVM `OptimizerSelfTest` suite, aligns (`zipalign -p -f 4`, pure DEX with zero `.so` libs so natively 16KB-page compatible), and signs v1+v2+v3 using a local keystore outside git (`~/.config/froggy-geo-studio/release.jks`).
 
 ---
 
@@ -23,11 +40,11 @@ Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place d
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install & Launch the Touch Control Center (`v1.3.0`)
+### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.0.0`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -fsSL https://labs.yuup.com/froggy-geo-studio-v1.3.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
+curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.0.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
 ```
 
 1. Tap the top-right **Port Control** icon in Terminal to allow port **`8765`**.

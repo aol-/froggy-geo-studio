@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Froggy Geo Studio</string>
+    <string name="service_label">Froggy Geo Studio Autopilot</string>
+    <string name="service_description">Automatically opens Froggy\'s World from Google Weather, detects your owned ornamentals, and arranges them into seed-safe geometric patterns while avoiding Stash. Swipe Home or tap Stop anytime to halt immediately.</string>
+</resources>
