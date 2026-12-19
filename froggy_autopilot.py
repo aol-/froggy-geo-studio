@@ -942,7 +942,7 @@ def auto_pair_workflow(
         if auto_install:
             AdbController.ensure_adb_installed(auto_install=True)
         else:
-            ans = input("adb not installed. Install via apt? [Y/n]: ").strip().lower()
+            ans = fgs.clean_input("adb not installed. Install via apt? [Y/n]: ").lower()
             if ans in ("", "y", "yes"):
                 AdbController.ensure_adb_installed(auto_install=True)
             else:
@@ -969,13 +969,20 @@ def auto_pair_workflow(
             reachable_ips.append(ip)
 
     if not reachable_ips and not host_hint:
-        print("\nTip: Toggle Wireless debugging ON first.")
+        print("\nTip: Ensure Wi-Fi is ON (not 5G) and")
+        print("Wireless debugging is toggled ON.")
         print("No open ADB port seen on VM gateway directly.")
         print("Look at Settings > Wireless debugging for")
         print("just the IP (e.g. 192.168.1.42, NO port).")
-        wifi_ip = input("Phone Wi-Fi IP (Enter to watch mDNS/gw): ").strip()
+        wifi_ip = fgs.clean_input("Phone Wi-Fi IP (Enter to watch mDNS/gw): ")
         if wifi_ip:
             wifi_ip = wifi_ip.split(":")[0].strip()
+            try:
+                ipaddress.IPv4Address(wifi_ip)
+            except ValueError:
+                print(f"Ignoring invalid IP '{wifi_ip}'.")
+                wifi_ip = ""
+        if wifi_ip:
             ports = scan_open_tcp_ports(wifi_ip)
             baseline[wifi_ip] = set(ports)
             if wifi_ip not in cand_ips:
@@ -994,7 +1001,7 @@ def auto_pair_workflow(
         print("\nChoose automated pairing method:")
         print(" [1] Camera QR Auto-Pair (ZERO typing!)")
         print(" [2] 6-Digit Code (auto-finds IP & ports)")
-        pick = input("Select [1/2, default 1]: ").strip()
+        pick = fgs.clean_input("Select [1/2, default 1]: ")
         if pick == "2":
             code_mode = True
         else:
@@ -1079,16 +1086,19 @@ def auto_pair_workflow(
 
     if not found_pair:
         print("Could not auto-detect pairing port.")
-        raw_addr = input("Fallback Pair IP:PORT: ").strip()
+        raw_addr = fgs.clean_input("Fallback Pair IP:PORT: ")
         if ":" not in raw_addr:
             print("Aborted.")
             return 1
         ip_s, p_s = raw_addr.rsplit(":", 1)
+        if not p_s.strip().isdigit():
+            print(f"Invalid port '{p_s}'. Aborted.")
+            return 1
         found_pair = (ip_s.strip(), int(p_s.strip()))
     else:
         print(f"\nAuto-detected pairing port: {found_pair[0]}:{found_pair[1]}!")
 
-    code = input("Enter ONLY the 6-digit Pairing Code: ").strip()
+    code = fgs.clean_input("Enter ONLY the 6-digit Pairing Code: ")
     if not code:
         print("Aborted.")
         return 1
@@ -1703,7 +1713,7 @@ def run_autopilot(
             break
 
         if step_confirm:
-            ans = input(f"Execute Move #{mv['step']} [{mv['action']}] {mv['item_name']}? [y/N/q]: ").strip().lower()
+            ans = fgs.clean_input(f"Execute Move #{mv['step']} [{mv['action']}] {mv['item_name']}? [y/N/q]: ").lower()
             if ans == "q":
                 aborted = True
                 abort_reason = "User quit step confirmation."

@@ -23,14 +23,17 @@ Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place d
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install `froggy-geo-studio` (`v1.2.0`)
+### 2. Install `froggy-geo-studio` (`v1.2.1`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.2.0.tar.gz
-tar -xzf froggy-geo-studio-v1.2.0.tar.gz
-cd froggy-geo-studio
-./install.sh
+curl -fsSL https://labs.yuup.com/froggy-geo-studio-v1.2.1.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh
+```
+
+Future updates take a single short command:
+
+```bash
+froggy update
 ```
 
 `./install.sh` automatically:

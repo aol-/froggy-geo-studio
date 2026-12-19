@@ -656,6 +656,12 @@ class TestQrAndAutoPairing(unittest.TestCase):
             self.assertFalse(ok2)
             self.assertIn("Wrong password", out2)
 
+    def test_sanitize_terminal_text_strips_touchbar_ansi_escapes(self) -> None:
+        self.assertEqual(fgs.sanitize_terminal_text("\x1b[F"), "")
+        self.assertEqual(fgs.sanitize_terminal_text("^[[F"), "")
+        self.assertEqual(fgs.sanitize_terminal_text("  \x1b[H192.168.1.42\x1b[A\x1b[F  "), "192.168.1.42")
+        self.assertEqual(fgs.sanitize_terminal_text("^[[F654321^[[H"), "654321")
+
 
 if __name__ == "__main__":
     unittest.main()

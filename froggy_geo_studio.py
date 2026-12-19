@@ -31,12 +31,28 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
+
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
+
+
+def sanitize_terminal_text(raw: str) -> str:
+    """Strips accidental Android Terminal toolbar ANSI escapes (e.g. End '^[[F', Home '^[[H')."""
+    cleaned = _ANSI_ESC_RE.sub("", raw or "")
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    return cleaned.strip()
+
+
+def clean_input(prompt: str) -> str:
+    return sanitize_terminal_text(input(prompt))
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG_PATH = SCRIPT_DIR / "catalog.default.json"
@@ -2818,7 +2834,7 @@ def cmd_adb_script(args: argparse.Namespace) -> int:
             f"\nMove #{mv['step']} ({mv['action']}): {mv['item_name']} -> {mv['zone_label']}{warn}"
         )
         if args.step:
-            ans = input("  Execute this drag via ADB? [y/N/q]: ").strip().lower()
+            ans = clean_input("  Execute this drag via ADB? [y/N/q]: ").lower()
             if ans == "q":
                 print("Aborted by user.")
                 return 0
@@ -2940,6 +2956,51 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(_args: argparse.Namespace) -> int:
+    """Self-updates froggy-geo-studio in-place from the latest GitHub release tarball."""
+    api_url = "https://api.github.com/repos/aol-/froggy-geo-studio/releases/latest"
+    print(f"Current version: v{__version__}")
+    print("Checking latest release on GitHub...")
+    req = urllib.request.Request(api_url, headers={"User-Agent": f"froggy-geo-studio/{__version__}"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        meta = json.loads(resp.read().decode("utf-8"))
+    tag = meta.get("tag_name", "")
+    assets = meta.get("assets", [])
+    tar_url = next(
+        (a.get("browser_download_url") for a in assets if str(a.get("name", "")).endswith(".tar.gz")),
+        None,
+    )
+    if not tar_url:
+        raise RuntimeError(f"No .tar.gz release asset found for {tag or 'latest'}.")
+    print(f"Downloading {tag} -> {tar_url}")
+    with tempfile.TemporaryDirectory() as td:
+        archive = Path(td) / "release.tar.gz"
+        req2 = urllib.request.Request(tar_url, headers={"User-Agent": f"froggy-geo-studio/{__version__}"})
+        with urllib.request.urlopen(req2, timeout=30) as r2:
+            archive.write_bytes(r2.read())
+        with tarfile.open(archive, "r:gz") as tf:
+            for member in tf.getmembers():
+                parts = Path(member.name).parts
+                if len(parts) < 2 or ".." in parts or Path(member.name).is_absolute():
+                    continue
+                rel = Path(*parts[1:])
+                dest = SCRIPT_DIR / rel
+                if member.isdir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f is not None:
+                        dest.write_bytes(src_f.read())
+                        if member.mode & 0o111:
+                            dest.chmod(0o755)
+    installer = SCRIPT_DIR / "install.sh"
+    if installer.is_file():
+        subprocess.run(["bash", str(installer)], check=False)
+    print(f"\nUpdated cleanly to {tag}!")
+    return 0
+
+
 def cmd_env(_args: argparse.Namespace) -> int:
     print(json.dumps(detect_environment(), indent=2))
     return 0
@@ -2954,8 +3015,7 @@ def _print_quick_card() -> None:
     print("  froggy autopilot Auto-open & place items!")
     print("  froggy studio    Mobile Touch Studio :8765")
     print("  froggy demo      28-item geometric demo")
-    print("  froggy plan --items 'Lamp Post:6,Rose:12'")
-    print("  froggy shop --items 'Moonflower:8'")
+    print("  froggy update    Update to latest version")
     print("  froggy --help    Full CLI options")
 
 
@@ -2974,7 +3034,7 @@ def cmd_interactive_menu(catalog_path: str) -> int:
         print(" [6] Weather-Token Daily Shop Planner")
         print(" [q] Quit")
         try:
-            choice = input("\nSelect [1-6/q]: ").strip().lower()
+            choice = clean_input("\nSelect [1-6/q]: ").lower()
         except (EOFError, KeyboardInterrupt):
             print("")
             return 0
@@ -2985,14 +3045,14 @@ def cmd_interactive_menu(catalog_path: str) -> int:
             print("\nPatterns:")
             for idx, pname in enumerate(pattern_names, start=1):
                 print(f"  [{idx}] {pname}")
-            pick = input("Pattern [1-7, default 1]: ").strip()
+            pick = clean_input("Pattern [1-7, default 1]: ")
             p_idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(pattern_names) else 0
             print("Mode: [1] Auto (island+drawer) [2] Drawer only [3] Island only")
-            m_pick = input("Mode [1-3, default 1]: ").strip()
+            m_pick = clean_input("Mode [1-3, default 1]: ")
             mode = {"2": "drawer", "3": "island"}.get(m_pick, "auto")
-            cnt_raw = input("Target item count (Enter=auto detect): ").strip()
+            cnt_raw = clean_input("Target item count (Enter=auto detect): ")
             cnt = int(cnt_raw) if cnt_raw.isdigit() and int(cnt_raw) > 0 else None
-            dry = input("Dry-run scan only first? [y/N]: ").strip().lower() == "y"
+            dry = clean_input("Dry-run scan only first? [y/N]: ").lower() == "y"
             ns = argparse.Namespace(
                 catalog=catalog_path, pattern=pattern_names[p_idx], mode=mode,
                 count=cnt, items=None, symmetry=6, plane="island", drawer_pages=3,
@@ -3020,7 +3080,7 @@ def cmd_interactive_menu(catalog_path: str) -> int:
             print("\nPatterns:")
             for idx, pname in enumerate(pattern_names, start=1):
                 print(f"  [{idx}] {pname}")
-            pick = input("Pattern [1-7, default 1]: ").strip()
+            pick = clean_input("Pattern [1-7, default 1]: ")
             p_idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(pattern_names) else 0
             ns = argparse.Namespace(
                 catalog=catalog_path, pattern=pattern_names[p_idx], symmetry=6,
@@ -3029,13 +3089,13 @@ def cmd_interactive_menu(catalog_path: str) -> int:
             )
             cmd_demo(ns)
         elif choice == "5":
-            spec = input("\nItems (e.g. Lamp Post:6,Moonflower:12): ").strip()
+            spec = clean_input("\nItems (e.g. Lamp Post:6,Moonflower:12): ")
             if not spec:
                 continue
             print("Patterns:")
             for idx, pname in enumerate(pattern_names, start=1):
                 print(f"  [{idx}] {pname}")
-            pick = input("Pattern [1-7, default 1]: ").strip()
+            pick = clean_input("Pattern [1-7, default 1]: ")
             p_idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(pattern_names) else 0
             ns = argparse.Namespace(
                 catalog=catalog_path, items=spec, inventory=None, from_inventory=False,
@@ -3045,10 +3105,10 @@ def cmd_interactive_menu(catalog_path: str) -> int:
             )
             cmd_plan(ns)
         elif choice == "6":
-            want = input("\nDesired items (e.g. Moonflower:8,Lamp Post:4): ").strip()
+            want = clean_input("\nDesired items (e.g. Moonflower:8,Lamp Post:4): ")
             if not want:
                 continue
-            have = input("Owned items (optional, Enter to skip): ").strip()
+            have = clean_input("Owned items (optional, Enter to skip): ")
             ns = argparse.Namespace(catalog=catalog_path, items=want, have=have, json=False)
             cmd_shop(ns)
         else:
@@ -3170,6 +3230,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--serial", default=None)
     p_cap.add_argument("--out", default=None)
     p_cap.set_defaults(func=cmd_adb_capture)
+
+    p_upd = sub.add_parser("update", help="Self-update froggy-geo-studio to the latest GitHub release.")
+    p_upd.set_defaults(func=cmd_update)
 
     p_env = sub.add_parser("env", help="Inspect detected Android AVF / Termux / Linux runtime environment.")
     p_env.set_defaults(func=cmd_env)
