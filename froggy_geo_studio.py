@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG_PATH = SCRIPT_DIR / "catalog.default.json"
@@ -2185,8 +2185,8 @@ def compute_shop_plan(
 
 
 def render_ansi_island(plan_result: Dict[str, Any], width: int = 58, use_color: bool = True) -> str:
-    cols = max(38, min(width, 84))
-    rows = max(18, int(cols * 0.46))
+    cols = max(36, min(width, 84))
+    rows = max(16, int(cols * 0.46))
     prof_d = plan_result["profile"]
     profile = build_device_profile(calibration=prof_d)
     profile.width = prof_d["width"]
@@ -2251,7 +2251,10 @@ def render_ansi_island(plan_result: Dict[str, Any], width: int = 58, use_color: 
         color_grid[rr][cc] = ANSI_COLOR_MAP.get(pl["color_family"], "\033[96m")
 
     lines: List[str] = []
-    title = f" FROGGY'S WORLD // {plan_result['pattern'].upper()} ({plan_result['plane']} plane, sym={plan_result['symmetry']}) "
+    if cols < 52:
+        title = f" FROGGY // {plan_result['pattern'].upper()} ({plan_result['plane']}) "
+    else:
+        title = f" FROGGY'S WORLD // {plan_result['pattern'].upper()} ({plan_result['plane']} plane, sym={plan_result['symmetry']}) "
     border = "+" + "-" * (cols) + "+"
     lines.append(border)
     lines.append("|" + title[:cols].center(cols) + "|")
@@ -2267,7 +2270,11 @@ def render_ansi_island(plan_result: Dict[str, Any], width: int = 58, use_color: 
                 row_chars.append(ch)
         lines.append("|" + "".join(row_chars) + "|")
     lines.append(border)
-    lines.append("Legend: [M] Mushroom House  [!] Stash Hazard  === Bottom Drawer Zone  # Island Edge")
+    if cols < 64:
+        lines.append("[M] House  [!] Stash  # Island Edge")
+        lines.append("=== Bottom Inventory Drawer Zone")
+    else:
+        lines.append("Legend: [M] Mushroom House  [!] Stash Hazard  === Bottom Drawer Zone  # Island Edge")
     return "\n".join(lines)
 
 
@@ -2497,12 +2504,24 @@ def serve_studio(html_path: Path, bind: str = "0.0.0.0", port: int = 8765) -> No
         allow_reuse_address = True
 
     env = detect_environment()
-    print(f"Froggy Geo Studio HTTP Server listening on http://{bind}:{port}/")
-    print(f"  - Pixel 11 Pro AVF Port Forwarding: http://localhost:{port}/")
-    for ip in env["local_ips"]:
-        print(f"  - Direct Android Chrome Container IP: http://{ip}:{port}/")
-    print(f"  - Offline HTML File: {html_path}")
-    print("Press Ctrl+C to stop.")
+    cols = shutil.get_terminal_size(fallback=(64, 24)).columns
+    if cols < 60:
+        print(f"Froggy Touch Studio LIVE on :{port}")
+        print(f"1. Tap top-right Port Control icon")
+        print(f"   (or Allow port {port} prompt)")
+        print(f"2. Open Chrome on Pixel:")
+        print(f"   http://localhost:{port}/")
+        for ip in env["local_ips"]:
+            print(f"   or http://{ip}:{port}/")
+        print(f"HTML file: {html_path}")
+        print("Ctrl+C to stop.")
+    else:
+        print(f"Froggy Geo Studio HTTP Server listening on http://{bind}:{port}/")
+        print(f"  - Pixel 11 Pro AVF Port Control: allow port {port}, then open http://localhost:{port}/ in Chrome")
+        for ip in env["local_ips"]:
+            print(f"  - Direct Android Chrome Container IP: http://{ip}:{port}/")
+        print(f"  - Offline HTML File: {html_path}")
+        print("Press Ctrl+C to stop.")
 
     with ReusableTCPServer((bind, port), StudioHandler) as httpd:
         try:
@@ -2518,42 +2537,60 @@ def serve_studio(html_path: Path, bind: str = "0.0.0.0", port: int = 8765) -> No
 
 def _print_plan_summary(plan_result: Dict[str, Any], no_color: bool = False) -> None:
     cols = shutil.get_terminal_size(fallback=(64, 24)).columns
-    map_width = max(40, min(cols - 2, 66))
+    map_width = max(36, min(cols - 2, 66))
+    narrow = cols < 60
     print(render_ansi_island(plan_result, width=map_width, use_color=not no_color))
     m = plan_result["metrics"]
     print("")
-    print(f"Optimization Metrics ({plan_result['pattern']} | {plan_result['profile']['name']}):")
-    print(f"  Items Organized     : {m['total_items']} ({m['no_op_items']} already in place)")
-    print(f"  Collision-Free Moves: {m['active_moves']} (cycles broken via nursery: {m['cycles_broken']})")
-    print(f"  Seeds Reverted      : {m['seeds_reverted']} (100% seed-safe in-place drags)")
-    print(f"  Stash Detours Added : {m['stash_detours']}")
-    print(f"  Bottom-Bar Pan Flags: {m['drawer_pan_warnings']}")
-    print(
-        f"  Total Drag Distance : {m['total_drag_px']} px "
-        f"(direct assignment saved {m['drag_distance_saved_pct']}% vs unoptimized order)"
-    )
-    print("")
-    print("Ordered Move Checklist (keep bottom inventory drawer open while dragging):")
+    if narrow:
+        print(f"Metrics ({plan_result['pattern']} | {plan_result['profile']['name']}):")
+        print(f"  Items: {m['total_items']} ({m['no_op_items']} in place)")
+        print(f"  Moves: {m['active_moves']} (cycles: {m['cycles_broken']})")
+        print(f"  Seeds Reverted: {m['seeds_reverted']} (seed-safe)")
+        print(f"  Stash Detours : {m['stash_detours']} | Pan-N: {m['drawer_pan_warnings']}")
+        print(f"  Drag: {m['total_drag_px']}px ({m['drag_distance_saved_pct']}% saved)")
+        print("")
+        print("Drag Checklist (keep drawer open):")
+    else:
+        print(f"Optimization Metrics ({plan_result['pattern']} | {plan_result['profile']['name']}):")
+        print(f"  Items Organized     : {m['total_items']} ({m['no_op_items']} already in place)")
+        print(f"  Collision-Free Moves: {m['active_moves']} (cycles broken via nursery: {m['cycles_broken']})")
+        print(f"  Seeds Reverted      : {m['seeds_reverted']} (100% seed-safe in-place drags)")
+        print(f"  Stash Detours Added : {m['stash_detours']}")
+        print(f"  Bottom-Bar Pan Flags: {m['drawer_pan_warnings']}")
+        print(
+            f"  Total Drag Distance : {m['total_drag_px']} px "
+            f"(direct assignment saved {m['drag_distance_saved_pct']}% vs unoptimized order)"
+        )
+        print("")
+        print("Ordered Move Checklist (keep bottom inventory drawer open while dragging):")
     for mv in plan_result["moves"]:
         flags = []
         if mv["stash_detour"]:
-            flags.append("STASH-DETOUR")
+            flags.append("STASH")
         if mv["pan_camera_north_first"]:
-            flags.append("PAN-NORTH")
+            flags.append("PAN-N")
         if mv["action"] == "STAGE":
-            flags.append("NURSERY-PARK")
-        flag_str = f" [{' | '.join(flags)}]" if flags else ""
+            flags.append("NURSERY")
+        flag_str = f" [{'|'.join(flags)}]" if flags else ""
         if mv["action"] == "PLACE_FROM_INVENTORY":
             tx, ty = mv["waypoints_screen"][-1]
-            print(f"  #{mv['step']:02d} [PLACE ] {mv['item_name']} -> {mv['zone_label']} ({tx:.0f},{ty:.0f}){flag_str}")
+            if narrow:
+                print(f"#{mv['step']:02d} PLACE {mv['item_name'][:16]} -> ({tx:.0f},{ty:.0f}){flag_str}")
+            else:
+                print(f"  #{mv['step']:02d} [PLACE ] {mv['item_name']} -> {mv['zone_label']} ({tx:.0f},{ty:.0f}){flag_str}")
         else:
             sx, sy = mv["waypoints_screen"][0]
             tx, ty = mv["waypoints_screen"][-1]
             via = f" via ({mv['waypoints_screen'][1][0]:.0f},{mv['waypoints_screen'][1][1]:.0f})" if len(mv["waypoints_screen"]) > 2 else ""
-            print(
-                f"  #{mv['step']:02d} [{mv['action']:<7}] {mv['item_name']} "
-                f"({sx:.0f},{sy:.0f}){via} -> ({tx:.0f},{ty:.0f}) [{mv['zone_label']}]{flag_str}"
-            )
+            if narrow:
+                print(f"#{mv['step']:02d} {mv['action'][:5]} {mv['item_name'][:15]}{flag_str}")
+                print(f"    ({sx:.0f},{sy:.0f}){via}->({tx:.0f},{ty:.0f}) {mv['zone_label']}")
+            else:
+                print(
+                    f"  #{mv['step']:02d} [{mv['action']:<7}] {mv['item_name']} "
+                    f"({sx:.0f},{sy:.0f}){via} -> ({tx:.0f},{ty:.0f}) [{mv['zone_label']}]{flag_str}"
+                )
 
 
 def cmd_patterns(_args: argparse.Namespace) -> int:
@@ -2567,15 +2604,23 @@ def cmd_patterns(_args: argparse.Namespace) -> int:
 def cmd_catalog(args: argparse.Namespace) -> int:
     catalog = Catalog.load(Path(args.catalog))
     items = catalog.filter(pool=args.pool, category=args.category, search=args.search)
+    cols = shutil.get_terminal_size(fallback=(64, 24)).columns
     print(f"Showing {len(items)} of {len(catalog.items)} Froggy's World items:\n")
-    print(f"{'ID':<22} {'NAME':<24} {'POOL':<8} {'COST':>4} {'RAD':>5} {'TIER':>4} {'FLORA':<5} {'COLOR':<8}")
-    print("-" * 86)
-    for it in items:
-        flora = "YES" if it.is_living_flora else "no"
-        print(
-            f"{it.id:<22} {it.name:<24} {it.weather_pool:<8} {it.token_cost:>4} "
-            f"{it.footprint_radius:>5.3f} {it.height_tier:>4} {flora:<5} {it.color_family:<8}"
-        )
+    if cols < 64:
+        print(f"{'NAME':<22} {'POOL':<7} {'COST':>4} {'FLR':<3}")
+        print("-" * 40)
+        for it in items:
+            flora = "YES" if it.is_living_flora else "no"
+            print(f"{it.name[:22]:<22} {it.weather_pool:<7} {it.token_cost:>4} {flora:<3}")
+    else:
+        print(f"{'ID':<22} {'NAME':<24} {'POOL':<8} {'COST':>4} {'RAD':>5} {'TIER':>4} {'FLORA':<5} {'COLOR':<8}")
+        print("-" * 86)
+        for it in items:
+            flora = "YES" if it.is_living_flora else "no"
+            print(
+                f"{it.id:<22} {it.name:<24} {it.weather_pool:<8} {it.token_cost:>4} "
+                f"{it.footprint_radius:>5.3f} {it.height_tier:>4} {flora:<5} {it.color_family:<8}"
+            )
     return 0
 
 
@@ -2672,13 +2717,23 @@ def cmd_shop(args: argparse.Namespace) -> int:
         print("You already own every ornamental required for this geometric blueprint!")
         return 0
 
-    print(f"{'ITEM':<24} {'MISS':>4} {'POOL':<8} {'TOKENS':>7} {'EST. DAYS':>10}")
-    print("-" * 58)
-    for d in plan["deficits"]:
-        print(
-            f"{d['name']:<24} {d['missing']:>4} {d['weather_pool']:<8} "
-            f"{d['tokens_needed']:>7} {d['expected_days']:>9.1f}d"
-        )
+    cols = shutil.get_terminal_size(fallback=(64, 24)).columns
+    if cols < 60:
+        print(f"{'ITEM':<18} {'MS':>2} {'POOL':<6} {'TOK':>4} {'DAYS':>6}")
+        print("-" * 40)
+        for d in plan["deficits"]:
+            print(
+                f"{d['name'][:18]:<18} {d['missing']:>2} {d['weather_pool']:<6} "
+                f"{d['tokens_needed']:>4} {d['expected_days']:>5.1f}d"
+            )
+    else:
+        print(f"{'ITEM':<24} {'MISS':>4} {'POOL':<8} {'TOKENS':>7} {'EST. DAYS':>10}")
+        print("-" * 58)
+        for d in plan["deficits"]:
+            print(
+                f"{d['name']:<24} {d['missing']:>4} {d['weather_pool']:<8} "
+                f"{d['tokens_needed']:>7} {d['expected_days']:>9.1f}d"
+            )
     print("\nWeather Token Budget:")
     for pool, total in plan["token_totals"].items():
         if total > 0:
@@ -2812,6 +2867,93 @@ def cmd_env(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_quick_card() -> None:
+    print(f"+--------------------------------------------+")
+    print(f"|   FROGGY GEO STUDIO v{__version__:<6} (Pixel 11 Pro)  |")
+    print(f"+--------------------------------------------+")
+    print("Quick commands (alias: 'froggy'):")
+    print("  froggy studio   Start Mobile Touch Studio")
+    print("  froggy demo     28-item geometric map demo")
+    print("  froggy plan --items 'Lamp Post:6,Rose:12'")
+    print("  froggy shop --items 'Moonflower:8'")
+    print("  froggy catalog  Browse 64 ornamentals")
+    print("  froggy patterns List 7 geometric patterns")
+    print("  froggy --help   Full CLI options")
+
+
+def cmd_interactive_menu(catalog_path: str) -> int:
+    pattern_names = list(PATTERN_INFO.keys())
+    while True:
+        print("")
+        print("+--------------------------------------------+")
+        print(f"|   FROGGY GEO STUDIO v{__version__:<6} // PHONE MENU   |")
+        print("+--------------------------------------------+")
+        print(" [1] Start Mobile Touch Studio (port 8765)")
+        print(" [2] Run 28-Item Geometric Demo")
+        print(" [3] Optimize My Ornamentals (guided)")
+        print(" [4] Weather-Token Daily Shop Planner")
+        print(" [5] Browse 64-Item Catalog")
+        print(" [q] Quit")
+        try:
+            choice = input("\nSelect [1-5/q]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return 0
+
+        if choice in ("q", "quit", "exit", ""):
+            return 0
+        if choice == "1":
+            ns = argparse.Namespace(
+                catalog=catalog_path, port=8765, bind="0.0.0.0", out=None,
+                export_only=False, plan=None, items=None, pattern="concentric",
+                symmetry=6, device="pixel-11-pro", resolution=None,
+            )
+            cmd_studio(ns)
+        elif choice == "2":
+            print("\nPatterns:")
+            for idx, pname in enumerate(pattern_names, start=1):
+                print(f"  [{idx}] {pname}")
+            pick = input("Pattern [1-7, default 1]: ").strip()
+            p_idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(pattern_names) else 0
+            ns = argparse.Namespace(
+                catalog=catalog_path, pattern=pattern_names[p_idx], symmetry=6,
+                plane="island", device="pixel-11-pro", resolution=None, seed=42,
+                export_html=None, export_svg=None, export_json=None, no_color=False,
+            )
+            cmd_demo(ns)
+        elif choice == "3":
+            spec = input("\nItems (e.g. Lamp Post:6,Moonflower:12): ").strip()
+            if not spec:
+                continue
+            print("Patterns:")
+            for idx, pname in enumerate(pattern_names, start=1):
+                print(f"  [{idx}] {pname}")
+            pick = input("Pattern [1-7, default 1]: ").strip()
+            p_idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(pattern_names) else 0
+            ns = argparse.Namespace(
+                catalog=catalog_path, items=spec, inventory=None, from_inventory=False,
+                pattern=pattern_names[p_idx], symmetry=6, plane="island",
+                device="pixel-11-pro", resolution=None, seed=42,
+                export_html=None, export_svg=None, export_json=None, no_color=False,
+            )
+            cmd_plan(ns)
+        elif choice == "4":
+            want = input("\nDesired items (e.g. Moonflower:8,Lamp Post:4): ").strip()
+            if not want:
+                continue
+            have = input("Owned items (optional, Enter to skip): ").strip()
+            ns = argparse.Namespace(catalog=catalog_path, items=want, have=have, json=False)
+            cmd_shop(ns)
+        elif choice == "5":
+            q = input("\nSearch or pool (day/night/rain/snow or Enter=all): ").strip().lower()
+            pool = q if q in ("day", "night", "rain", "snow", "sparkle") else None
+            search = None if pool or not q else q
+            ns = argparse.Namespace(catalog=catalog_path, pool=pool, category=None, search=search)
+            cmd_catalog(ns)
+        else:
+            print("Invalid choice. Enter 1-5 or q.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="froggy-geo-studio",
@@ -2819,7 +2961,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH), help="Path to item catalog JSON.")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_pat = sub.add_parser("patterns", help="List available geometric pattern generators.")
     p_pat.set_defaults(func=cmd_patterns)
@@ -2903,6 +3045,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command is None:
+        if sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("FROGGY_NO_MENU"):
+            return cmd_interactive_menu(args.catalog)
+        _print_quick_card()
+        return 0
     try:
         return int(args.func(args))
     except Exception as exc:  # noqa: BLE001

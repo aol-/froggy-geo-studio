@@ -7,3 +7,6 @@ __pycache__/
 out/
 *.swp
 .DS_Store
+/froggy
+/froggy-geo-studio
+

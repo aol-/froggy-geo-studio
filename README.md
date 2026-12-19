@@ -23,17 +23,30 @@ Isometric geometric pattern synthesizer, exact Hungarian minimum-cost in-place d
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install `froggy-geo-studio`
-Inside the Pixel 11 Pro **Terminal** app:
+### 2. Install `froggy-geo-studio` (`v1.0.1`)
+Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.0.0.tar.gz
-tar -xzf froggy-geo-studio-v1.0.0.tar.gz
+curl -LO https://github.com/aol-/froggy-geo-studio/releases/latest/download/froggy-geo-studio-v1.0.1.tar.gz
+tar -xzf froggy-geo-studio-v1.0.1.tar.gz
 cd froggy-geo-studio
 ./install.sh
 ```
 
-> On Pixel 11 Pro's AVF Debian Terminal, `./install.sh` automatically exports a self-contained offline HTML5 Touch Studio straight to `/mnt/shared/froggy-geo-studio.html` — which appears immediately in your phone's **Files → Downloads** folder so you can open it in Chrome without even configuring port forwarding!
+`./install.sh` automatically:
+- Links both `froggy-geo-studio` and the 6-letter Gboard-friendly alias **`froggy`** into `/usr/local/bin/` (via non-interactive `sudo -n` on `droid@debian`) so both work **immediately in the same terminal tab** without running `source ~/.bashrc`.
+- Persists `$HOME/.local/bin` into `~/.bashrc` / `~/.profile` idempotently and creates local `./froggy` symlinks.
+- Exports the offline HTML5 Touch Studio straight to `/mnt/shared/froggy-geo-studio.html` if shared Downloads storage is enabled.
+
+### 3. Run the Interactive Phone Menu or Web Touch Studio
+Just type `froggy` (zero arguments) for the numbered 50-column phone menu, or launch the Mobile Web Touch Studio directly:
+
+```bash
+froggy          # interactive numbered phone menu [1-5]
+froggy studio   # starts Touch Studio on 0.0.0.0:8765
+```
+
+When `froggy studio` starts inside Android's Terminal app, tap the top-right **Port Control** icon (or allow the port `8765` prompt) and open **`http://localhost:8765`** in Chrome on your Pixel 11 Pro!
 
 ---
 
@@ -55,9 +68,9 @@ cd froggy-geo-studio
 
 ### 1. Instant Showcase in Terminal (ANSI Isometric Map + Move Checklist)
 ```bash
-froggy-geo-studio demo --pattern concentric
-froggy-geo-studio demo --pattern phyllotaxis --symmetry 8
-froggy-geo-studio demo --pattern star-rose --symmetry 6 --plane screen
+froggy demo --pattern concentric
+froggy demo --pattern phyllotaxis --symmetry 8
+froggy demo --pattern star-rose --symmetry 6 --plane screen
 ```
 
 ### 2. Optimize Your Own Ornamentals (Phone-Friendly Shorthand or JSON)

@@ -315,6 +315,42 @@ class TestShopPlannerAndCLI(unittest.TestCase):
             )
             self.assertIn("adb -s 127.0.0.1:5555 shell input motionevent DOWN", r7.stdout)
 
+            # Zero-arg non-TTY invocation exits cleanly and prints compact quick card
+            r0 = subprocess.run(cli, capture_output=True, text=True, check=True)
+            self.assertIn("FROGGY GEO STUDIO", r0.stdout)
+            self.assertIn("froggy studio", r0.stdout)
+
+    def test_narrow_50_column_mobile_rendering(self) -> None:
+        profile = fgs.build_device_profile("pixel-11-pro")
+        pairs = fgs.parse_items_spec("Lamp Post:6, Moonflower:8, Apple Tree:2, Stone Path:4", self.catalog)
+        placed = fgs.expand_spec_to_placed_items(pairs, profile=profile, simulate_scattered=True, seed=7)
+        plan = fgs.optimize_layout(placed, pattern="concentric", profile=profile)
+        rendered = fgs.render_ansi_island(plan, width=46, use_color=False)
+        for line in rendered.splitlines():
+            self.assertLessEqual(len(line), 48, f"Line exceeded 50-col portrait budget ({len(line)} chars): {line!r}")
+
+    def test_install_script_idempotent_in_temp_home(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_home:
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": fake_home,
+                "FROGGY_SKIP_SYSTEM_BIN": "1",
+            }
+            for _ in range(2):
+                res = subprocess.run(
+                    ["bash", str(ROOT / "install.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("Installed short alias", res.stdout)
+            fh = Path(fake_home)
+            self.assertTrue((fh / ".local" / "bin" / "froggy").is_symlink())
+            self.assertTrue((fh / ".local" / "bin" / "froggy-geo-studio").is_symlink())
+            bashrc = (fh / ".bashrc").read_text(encoding="utf-8")
+            self.assertEqual(bashrc.count('$HOME/.local/bin'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
