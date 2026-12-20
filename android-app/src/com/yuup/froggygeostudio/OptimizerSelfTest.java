@@ -556,12 +556,15 @@ public final class OptimizerSelfTest {
         assertTrue(Math.hypot(btnHit[0] - btnX, btnHit[1] - btnY) < 10.0,
                 "Bottom-left edit button centroid drifted: (" + btnHit[0] + "," + btnHit[1] + ")");
 
-        // Now paint full-width open inventory drawer -> must return TRUE
+        // Now paint full-width open inventory drawer + fake bottom-edge nav pill at y=0.94*H -> must return TRUE and ignore nav pill
         int[] openDrawerFrame = Arrays.copyOf(closedLoadedFrame, closedLoadedFrame.length);
         drawRect(openDrawerFrame, w, h, 0, (int) base.bottomDrawerY, w, h, 0xFFF2ECE0);
+        drawDisc(openDrawerFrame, w, h, w * 0.5, h * 0.94, 24.0, 0xFF37474F);
         int[] openDs = FroggyCore.downsampleArgb(openDrawerFrame, w, h, ds);
         assertTrue(FroggyCore.isInventoryDrawerOpenDownsampled(openDs, dsW, dsH, ds, base),
                 "Expected full-width open drawer to be detected as OPEN");
+        assertTrue(FroggyCore.detectDrawerSlotsDownsampled(openDs, dsW, dsH, ds, base, 5).isEmpty(),
+                "Bottom navigation zone icon at y=0.94*H must never be detected as a draggable drawer slot!");
 
         // Test tall 2.5D sprite base-foot grab + visibly-empty turf target snapping
         int[] tallFrame = new int[w * h];

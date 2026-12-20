@@ -2748,7 +2748,7 @@ public final class FroggyCore {
         int drawerTop = (int) profile.bottomDrawerY;
         int drawerH = Math.max(120, profile.height - drawerTop);
         int y1 = Math.max(0, (int) ((drawerTop + drawerH * 0.08) / ds));
-        int y2 = Math.min(dsH, (int) ((drawerTop + drawerH * 0.76) / ds));
+        int y2 = Math.min(dsH, Math.min((int) ((profile.height * 0.885) / ds), (int) ((drawerTop + drawerH * 0.62) / ds)));
         int x1 = Math.max(0, (int) ((profile.width * 0.06) / ds));
         int x2 = Math.min(dsW, (int) ((profile.width * 0.94) / ds));
         if (x2 <= x1 + 4 || y2 <= y1 + 4) return Collections.emptyList();

@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.3.0).
+ * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.3.1).
  * - Zero Wireless Debugging, zero ADB, zero QR codes, zero network traffic.
  * - Off-main-thread API 30+ takeScreenshot() at downsample=2 (no main-thread ANR).
  * - Compact TYPE_ACCESSIBILITY_OVERLAY Floating Live HUD with FLAG_KEEP_SCREEN_ON
@@ -264,7 +264,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
 
         mainHandler.post(this::ensureHudAttached);
-        emitStatus("Autopilot Ready", "Accessibility service connected (v2.3.0).");
+        emitStatus("Autopilot Ready", "Accessibility service connected (v2.3.1).");
     }
 
     @Override
@@ -272,6 +272,14 @@ public class FroggyAccessibilityService extends AccessibilityService {
         if (event != null && event.getPackageName() != null) {
             String pkg = event.getPackageName().toString();
             if (!pkg.isEmpty() && !"android".equals(pkg) && !"com.android.systemui".equals(pkg)) {
+                // On Pixel phones, Quickstep gesture bar runs inside nexuslauncher; ignore transient
+                // Quickstep events while Froggy's World is still the top full-screen app window.
+                if ("com.google.android.apps.nexuslauncher".equals(pkg)) {
+                    String topWin = getTopFullscreenAppWindowPackage();
+                    if (isAllowedFroggyPackage(topWin)) {
+                        return;
+                    }
+                }
                 boolean changed = !pkg.equals(lastEventPackage);
                 lastEventPackage = pkg;
                 if (changed) {
@@ -642,6 +650,24 @@ public class FroggyAccessibilityService extends AccessibilityService {
         if (requireFroggyForeground) {
             String fg = getActiveApplicationPackage();
             if (!fg.isEmpty() && !isAllowedFroggyPackage(fg)) {
+                // Pause (dispatching zero touches) up to 950ms to distinguish transient Pixel Quickstep
+                // / screenshot-overlay focus blips from a real user switch to Home / another app.
+                long confirmDeadline = SystemClock.elapsedRealtime() + 950L;
+                while (SystemClock.elapsedRealtime() < confirmDeadline) {
+                    if (cancelRequested.get()) {
+                        throw new SafetyStopException("Stopped by user request.");
+                    }
+                    try {
+                        Thread.sleep(160L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new SafetyStopException("Interrupted.");
+                    }
+                    fg = getActiveApplicationPackage();
+                    if (fg.isEmpty() || isAllowedFroggyPackage(fg)) {
+                        return;
+                    }
+                }
                 throw new SafetyStopException("Emergency stop: switched to '" + fg + "' (left Froggy's World).");
             }
         }
@@ -680,28 +706,49 @@ public class FroggyAccessibilityService extends AccessibilityService {
         return false;
     }
 
+    private String getTopFullscreenAppWindowPackage() {
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows == null || windows.isEmpty()) return "";
+            int[] sz = getScreenSize();
+            int minW = (int) (sz[0] * 0.65);
+            int minH = (int) (sz[1] * 0.45);
+            Rect rect = new Rect();
+            String bestPkg = "";
+            int bestLayer = Integer.MIN_VALUE;
+            for (AccessibilityWindowInfo win : windows) {
+                if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                win.getBoundsInScreen(rect);
+                if (rect.width() < minW || rect.height() < minH) continue;
+                AccessibilityNodeInfo r = win.getRoot();
+                if (r == null || r.getPackageName() == null) continue;
+                String p = r.getPackageName().toString();
+                if (p.isEmpty() || "com.android.systemui".equals(p) || getPackageName().equals(p)) continue;
+                int layer = win.getLayer();
+                if (layer >= bestLayer) {
+                    bestLayer = layer;
+                    bestPkg = p;
+                }
+            }
+            return bestPkg;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private String getActiveApplicationPackage() {
+        // 1. Prefer highest-layer full-screen TYPE_APPLICATION window (ignores Pixel Quickstep bar overlays)
+        String topFullscreen = getTopFullscreenAppWindowPackage();
+        if (!topFullscreen.isEmpty()) {
+            return topFullscreen;
+        }
+        // 2. Fallback to active window root
         try {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             if (root != null && root.getPackageName() != null) {
                 String p = root.getPackageName().toString();
                 if (!p.isEmpty() && !"com.android.systemui".equals(p) && !getPackageName().equals(p)) {
                     return p;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            List<AccessibilityWindowInfo> windows = getWindows();
-            if (windows != null) {
-                for (AccessibilityWindowInfo w : windows) {
-                    if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive()) {
-                        AccessibilityNodeInfo r = w.getRoot();
-                        if (r != null && r.getPackageName() != null) {
-                            String p = r.getPackageName().toString();
-                            if (!getPackageName().equals(p)) return p;
-                        }
-                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -835,8 +882,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
 
         // Hard screen-edge safety insets (100% clear of Android Back-gesture edges, top Close bar, & seed-reverting drawer)
-        double safeLeftX = Math.max(98.0, w * 0.076);
-        double safeRightX = Math.min(w - 98.0, w * 0.924);
+        double safeLeftX = Math.max(118.0, w * 0.088);
+        double safeRightX = Math.min(w - 118.0, w * 0.912);
         double safeTopY = Math.max(profile.topHeaderY + 52.0, h * 0.142);
         double safeBottomY = profile.bottomDrawerY - 54.0;
 
@@ -1163,7 +1210,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
         if (visualHit != null) raw.add(visualHit);
         raw.add(new double[] { w * 0.108, h * 0.908 });
         raw.add(new double[] { w * 0.108, h * 0.862 });
-        raw.add(new double[] { w * 0.115, h * 0.935 });
+        raw.add(new double[] { w * 0.108, h * 0.885 });
 
         List<double[]> dedup = new ArrayList<>();
         for (double[] cand : raw) {
@@ -1503,14 +1550,14 @@ public class FroggyAccessibilityService extends AccessibilityService {
 
     /** Strictly keeps all drag/swipe X coords outside Android's left/right system Back-gesture insets. */
     private static float clampSafeDragX(double v, int w) {
-        double edge = Math.max(96.0, w * 0.075);
+        double edge = Math.max(116.0, w * 0.088);
         return (float) Math.max(edge, Math.min(w - edge, v));
     }
 
-    /** Keeps drag/swipe Y coords clear of top status/close bar and bottom Android gesture nav bar. */
+    /** Keeps drag/swipe Y coords clear of top status/close bar and bottom Pixel Home-swipe / Quickstep zone. */
     private static float clampSafeDragY(double v, int h) {
         double top = Math.max(120.0, h * 0.08);
-        double bot = Math.min(h - 90.0, h * 0.94);
+        double bot = Math.min(h - 220.0, h * 0.895);
         return (float) Math.max(top, Math.min(bot, v));
     }
 

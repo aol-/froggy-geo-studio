@@ -31,7 +31,7 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.3.0 on Pixel 11 Pro.
+ * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.3.1 on Pixel 11 Pro.
  * - Guided 3-button Android 15/16/17 Restricted Settings unlock.
  * - 1-Tap Unrestricted Battery popup to stop Android's 60-second background auto-disable.
  * - Floating Live HUD + automatic Screen Stay-Awake during runs.
@@ -272,7 +272,7 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Froggy Geo Studio v2.3.0");
+        title.setText("Froggy Geo Studio v2.3.1");
         title.setTextColor(COL_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
