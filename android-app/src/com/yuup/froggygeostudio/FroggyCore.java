@@ -2121,79 +2121,297 @@ public final class FroggyCore {
         return profile.screenToIsland(cx, cy);
     }
 
+    public static boolean isYellowGridPixel(int r, int g, int b) {
+        return r >= 185 && g >= 158 && b <= 120 && (r - b) >= 80 && Math.abs(r - g) <= 70;
+    }
+
+    public static boolean isInventoryDrawerOpenDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile) {
+        int yRef1 = Math.max(0, (int) ((profile.height * 0.46) / ds));
+        int yRef2 = Math.min(dsH, (int) ((profile.height * 0.63) / ds));
+        int lx1 = Math.max(0, (int) ((profile.width * 0.03) / ds));
+        int lx2 = Math.min(dsW, (int) ((profile.width * 0.14) / ds));
+        int rx1 = Math.max(0, (int) ((profile.width * 0.86) / ds));
+        int rx2 = Math.min(dsW, (int) ((profile.width * 0.97) / ds));
+
+        int maxRef = Math.max(32, (yRef2 - yRef1) * ((lx2 - lx1) + (rx2 - rx1)) + 16);
+        int[] rr = new int[maxRef];
+        int[] rg = new int[maxRef];
+        int[] rb = new int[maxRef];
+        int refN = 0;
+
+        for (int dy = yRef1; dy < yRef2; dy += 2) {
+            int row = dy * dsW;
+            for (int dx = lx1; dx < lx2 && refN < maxRef; dx += 2) {
+                int c = dsArgb[row + dx];
+                rr[refN] = (c >> 16) & 0xFF;
+                rg[refN] = (c >> 8) & 0xFF;
+                rb[refN] = c & 0xFF;
+                refN++;
+            }
+            for (int dx = rx1; dx < rx2 && refN < maxRef; dx += 2) {
+                int c = dsArgb[row + dx];
+                rr[refN] = (c >> 16) & 0xFF;
+                rg[refN] = (c >> 8) & 0xFF;
+                rb[refN] = c & 0xFF;
+                refN++;
+            }
+        }
+        if (refN < 10) return false;
+        Arrays.sort(rr, 0, refN);
+        Arrays.sort(rg, 0, refN);
+        Arrays.sort(rb, 0, refN);
+        int mid = refN / 2;
+        int oceanR = rr[mid], oceanG = rg[mid], oceanB = rb[mid];
+
+        int bx1 = Math.max(0, (int) ((profile.width * 0.16) / ds));
+        int bx2 = Math.min(dsW, (int) ((profile.width * 0.84) / ds));
+        int by1 = Math.max(0, (int) ((profile.height * 0.76) / ds));
+        int by2 = Math.min(dsH, (int) ((profile.height * 0.88) / ds));
+        int diffCnt = 0;
+        int total = 0;
+        double lumaSum = 0.0;
+        for (int dy = by1; dy < by2; dy += 2) {
+            int row = dy * dsW;
+            for (int dx = bx1; dx < bx2; dx += 2) {
+                int c = dsArgb[row + dx];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                double d = Math.sqrt((r - oceanR) * (r - oceanR) + (g - oceanG) * (g - oceanG) + (b - oceanB) * (b - oceanB));
+                if (d > 38.0) diffCnt++;
+                lumaSum += 0.299 * r + 0.587 * g + 0.114 * b;
+                total++;
+            }
+        }
+        if (total == 0) return false;
+        double diffRatio = (double) diffCnt / total;
+        double meanLuma = lumaSum / total;
+        return diffRatio >= 0.55 && meanLuma >= 115.0;
+    }
+
+    public static double meanRegionDiffDownsampled(
+            int[] a, int[] b, int dsW, int dsH,
+            double x1Frac, double y1Frac, double x2Frac, double y2Frac) {
+        if (a == null || b == null || a.length != b.length) return 0.0;
+        int x1 = Math.max(0, (int) (dsW * x1Frac));
+        int x2 = Math.min(dsW, (int) (dsW * x2Frac));
+        int y1 = Math.max(0, (int) (dsH * y1Frac));
+        int y2 = Math.min(dsH, (int) (dsH * y2Frac));
+        double sum = 0.0;
+        int cnt = 0;
+        for (int dy = y1; dy < y2; dy += 2) {
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx += 2) {
+                int ca = a[row + dx];
+                int cb = b[row + dx];
+                int dr = ((ca >> 16) & 0xFF) - ((cb >> 16) & 0xFF);
+                int dg = ((ca >> 8) & 0xFF) - ((cb >> 8) & 0xFF);
+                int db = (ca & 0xFF) - (cb & 0xFF);
+                sum += Math.sqrt(dr * dr + dg * dg + db * db);
+                cnt++;
+            }
+        }
+        return cnt > 0 ? sum / cnt : 0.0;
+    }
+
     public static List<DetectedDrawerSlot> detectDrawerSlotsDownsampled(
             int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int numCols) {
         int drawerTop = (int) profile.bottomDrawerY;
         int drawerH = Math.max(120, profile.height - drawerTop);
-        int bandY1 = Math.max(0, (int) ((drawerTop + drawerH * 0.18) / ds));
-        int bandY2 = Math.min(dsH, (int) ((drawerTop + drawerH * 0.72) / ds));
-        int trayX1 = Math.max(0, (int) ((profile.width * 0.08) / ds));
-        int trayX2 = Math.min(dsW, (int) ((profile.width * 0.92) / ds));
-        int cellW = Math.max(4, (trayX2 - trayX1) / Math.max(1, numCols));
+        int y1 = Math.max(0, (int) ((drawerTop + drawerH * 0.08) / ds));
+        int y2 = Math.min(dsH, (int) ((drawerTop + drawerH * 0.76) / ds));
+        int x1 = Math.max(0, (int) ((profile.width * 0.06) / ds));
+        int x2 = Math.min(dsW, (int) ((profile.width * 0.94) / ds));
+        if (x2 <= x1 + 4 || y2 <= y1 + 4) return Collections.emptyList();
 
-        List<DetectedDrawerSlot> slots = new ArrayList<>();
-        for (int idx = 0; idx < numCols; idx++) {
-            int cx1 = trayX1 + idx * cellW + Math.max(1, cellW / 8);
-            int cx2 = trayX1 + (idx + 1) * cellW - Math.max(1, cellW / 8);
-            int cy1 = bandY1;
-            int cy2 = bandY2;
-            if (cx2 <= cx1 + 2 || cy2 <= cy1 + 2) continue;
-
-            int borderCount = (cx2 - cx1) * 2;
-            int[] br = new int[borderCount];
-            int[] bg = new int[borderCount];
-            int[] bb = new int[borderCount];
-            int bi = 0;
-            for (int x = cx1; x < cx2; x++) {
-                int cTop = dsArgb[cy1 * dsW + x];
-                br[bi] = (cTop >> 16) & 0xFF;
-                bg[bi] = (cTop >> 8) & 0xFF;
-                bb[bi] = cTop & 0xFF;
-                bi++;
-                int cBot = dsArgb[(cy2 - 1) * dsW + x];
-                br[bi] = (cBot >> 16) & 0xFF;
-                bg[bi] = (cBot >> 8) & 0xFF;
-                bb[bi] = cBot & 0xFF;
-                bi++;
-            }
-            Arrays.sort(br);
-            Arrays.sort(bg);
-            Arrays.sort(bb);
-            int mid = borderCount / 2;
-            int bgR = br[mid], bgG = bg[mid], bgB = bb[mid];
-
-            double fgR = 0.0, fgG = 0.0, fgB = 0.0;
-            int fgCnt = 0;
-            int total = 0;
-            double distSum = 0.0;
-            for (int y = cy1 + 1; y < cy2 - 1; y++) {
-                int row = y * dsW;
-                for (int x = cx1 + 1; x < cx2 - 1; x++) {
+        // 1. Estimate median tray/card background RGB across entire drawer strip
+        int maxSamples = Math.max(32, ((x2 - x1) * (y2 - y1)) / 2 + 32);
+        int[] br = new int[maxSamples];
+        int[] bg = new int[maxSamples];
+        int[] bb = new int[maxSamples];
+        int sCnt = 0;
+        for (int y = y1; y < y2; y++) {
+            int row = y * dsW;
+            for (int x = x1; x < x2; x++) {
+                if (((x + y) & 1) == 0 && sCnt < maxSamples) {
                     int c = dsArgb[row + x];
-                    int r = (c >> 16) & 0xFF;
-                    int g = (c >> 8) & 0xFF;
-                    int b = c & 0xFF;
-                    double d = Math.sqrt((r - bgR) * (r - bgR) + (g - bgG) * (g - bgG) + (b - bgB) * (b - bgB));
-                    distSum += d;
-                    total++;
-                    if (d > 38.0) {
-                        fgCnt++;
-                        fgR += r;
-                        fgG += g;
-                        fgB += b;
-                    }
+                    br[sCnt] = (c >> 16) & 0xFF;
+                    bg[sCnt] = (c >> 8) & 0xFF;
+                    bb[sCnt] = c & 0xFF;
+                    sCnt++;
                 }
             }
-            if (total == 0) continue;
-            double fgRatio = (double) fgCnt / total;
-            double meanDist = distSum / total;
-            if (fgRatio >= 0.09 && meanDist >= 12.0) {
-                String colFam = classifyRgbFamily(
-                        fgR / Math.max(1, fgCnt), fgG / Math.max(1, fgCnt), fgB / Math.max(1, fgCnt));
-                double sx = ((cx1 + cx2) * 0.5) * ds;
-                double sy = ((cy1 + cy2) * 0.5) * ds;
-                slots.add(new DetectedDrawerSlot(idx, sx, sy, colFam, Math.min(1.0, fgRatio * 2.5)));
+        }
+        if (sCnt < 16) return Collections.emptyList();
+        Arrays.sort(br, 0, sCnt);
+        Arrays.sort(bg, 0, sCnt);
+        Arrays.sort(bb, 0, sCnt);
+        int mid = sCnt / 2;
+        int bgR = br[mid], bgG = bg[mid], bgB = bb[mid];
+
+        // 2. Threshold foreground icon pixels and strip thin 1px card outline borders
+        boolean[] rawFg = new boolean[dsW * dsH];
+        for (int y = y1; y < y2; y++) {
+            int row = y * dsW;
+            for (int x = x1; x < x2; x++) {
+                int c = dsArgb[row + x];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                double d = Math.sqrt((r - bgR) * (r - bgR) + (g - bgG) * (g - bgG) + (b - bgB) * (b - bgB));
+                if (d > 30.0) {
+                    rawFg[row + x] = true;
+                }
             }
+        }
+
+        boolean[] fgMask = new boolean[dsW * dsH];
+        List<Integer> fgPts = new ArrayList<>();
+        for (int y = y1 + 1; y < y2 - 1; y++) {
+            int row = y * dsW;
+            for (int x = x1 + 1; x < x2 - 1; x++) {
+                int idx = row + x;
+                if (!rawFg[idx]) continue;
+                int nb = 0;
+                if (rawFg[idx - 1]) nb++;
+                if (rawFg[idx + 1]) nb++;
+                if (rawFg[idx - dsW]) nb++;
+                if (rawFg[idx + dsW]) nb++;
+                if (rawFg[idx - dsW - 1]) nb++;
+                if (rawFg[idx - dsW + 1]) nb++;
+                if (rawFg[idx + dsW - 1]) nb++;
+                if (rawFg[idx + dsW + 1]) nb++;
+                if (nb >= 3) {
+                    fgMask[idx] = true;
+                    fgPts.add(idx);
+                }
+            }
+        }
+
+        // 3. 4-connected BFS sprite components
+        boolean[] visited = new boolean[dsW * dsH];
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        // [sumX, sumY, sumR, sumG, sumB, count, minX, maxX, minY, maxY]
+        List<double[]> comps = new ArrayList<>();
+        int dsArea = ds * ds;
+        double maxIconW = profile.width * 0.30;
+
+        for (int seed : fgPts) {
+            if (visited[seed]) continue;
+            visited[seed] = true;
+            q.clear();
+            q.add(seed);
+            int cnt = 0;
+            double sx = 0.0, sy = 0.0, sr = 0.0, sg = 0.0, sb = 0.0;
+            int minX = dsW, maxX = 0, minY = dsH, maxY = 0;
+            while (!q.isEmpty()) {
+                int cur = q.poll();
+                int cx = cur % dsW;
+                int cy = cur / dsW;
+                int c = dsArgb[cur];
+                cnt++;
+                sx += cx;
+                sy += cy;
+                sr += (c >> 16) & 0xFF;
+                sg += (c >> 8) & 0xFF;
+                sb += c & 0xFF;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
+
+                if (cx + 1 < x2 && fgMask[cur + 1] && !visited[cur + 1]) {
+                    visited[cur + 1] = true;
+                    q.add(cur + 1);
+                }
+                if (cx - 1 >= x1 && fgMask[cur - 1] && !visited[cur - 1]) {
+                    visited[cur - 1] = true;
+                    q.add(cur - 1);
+                }
+                if (cy + 1 < y2 && fgMask[cur + dsW] && !visited[cur + dsW]) {
+                    visited[cur + dsW] = true;
+                    q.add(cur + dsW);
+                }
+                if (cy - 1 >= y1 && fgMask[cur - dsW] && !visited[cur - dsW]) {
+                    visited[cur - dsW] = true;
+                    q.add(cur - dsW);
+                }
+            }
+            int origArea = cnt * dsArea;
+            double bwPx = (maxX - minX + 1) * ds;
+            if (origArea < 120 || bwPx >= maxIconW) continue;
+            comps.add(new double[] { sx, sy, sr, sg, sb, cnt, minX, maxX, minY, maxY });
+        }
+
+        // 4. Agglomeratively merge nearby sprite parts within the same card (<= 68px)
+        double mergeDistPx = Math.max(48.0, profile.width * 0.055);
+        boolean mergedAny = true;
+        while (mergedAny) {
+            mergedAny = false;
+            for (int i = 0; i < comps.size(); i++) {
+                double[] a = comps.get(i);
+                double ax = (a[0] / a[5]) * ds;
+                double ay = (a[1] / a[5]) * ds;
+                for (int j = i + 1; j < comps.size(); j++) {
+                    double[] b = comps.get(j);
+                    double bx = (b[0] / b[5]) * ds;
+                    double by = (b[1] / b[5]) * ds;
+                    if (Math.hypot(ax - bx, ay - by) <= mergeDistPx) {
+                        double newMinX = Math.min(a[6], b[6]);
+                        double newMaxX = Math.max(a[7], b[7]);
+                        if ((newMaxX - newMinX + 1) * ds < profile.width * 0.28) {
+                            a[0] += b[0];
+                            a[1] += b[1];
+                            a[2] += b[2];
+                            a[3] += b[3];
+                            a[4] += b[4];
+                            a[5] += b[5];
+                            a[6] = newMinX;
+                            a[7] = newMaxX;
+                            a[8] = Math.min(a[8], b[8]);
+                            a[9] = Math.max(a[9], b[9]);
+                            comps.remove(j);
+                            mergedAny = true;
+                            break;
+                        }
+                    }
+                }
+                if (mergedAny) break;
+            }
+        }
+
+        // 5. Filter valid icon clusters, deduplicate horizontally, sort left-to-right
+        comps.sort((a, b) -> Double.compare(b[5], a[5]));
+        List<double[]> kept = new ArrayList<>();
+        double minSepX = Math.max(64.0, profile.width * 0.075);
+        for (double[] cl : comps) {
+            double origArea = cl[5] * dsArea;
+            double bwPx = (cl[7] - cl[6] + 1) * ds;
+            double bhPx = (cl[9] - cl[8] + 1) * ds;
+            if (origArea < 160.0 || bwPx < 14.0 || bhPx < 16.0) continue;
+            double cxPx = (cl[0] / cl[5]) * ds;
+            boolean tooClose = false;
+            for (double[] ex : kept) {
+                double exX = (ex[0] / ex[5]) * ds;
+                if (Math.abs(cxPx - exX) < minSepX) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose) kept.add(cl);
+        }
+
+        kept.sort(Comparator.comparingDouble(cl -> (cl[0] / cl[5]) * ds));
+        List<DetectedDrawerSlot> slots = new ArrayList<>(kept.size());
+        for (int idx = 0; idx < kept.size(); idx++) {
+            double[] cl = kept.get(idx);
+            double cnt = cl[5];
+            double sx = (cl[0] / cnt) * ds;
+            double sy = (cl[1] / cnt) * ds;
+            String colFam = classifyRgbFamily(cl[2] / cnt, cl[3] / cnt, cl[4] / cnt);
+            double conf = Math.min(1.0, (cnt * dsArea) / 1400.0);
+            slots.add(new DetectedDrawerSlot(idx, sx, sy, colFam, conf));
         }
         return slots;
     }
@@ -2222,10 +2440,16 @@ public final class FroggyCore {
                 validMask[idx] = true;
                 if (((dx + dy) & 1) == 0 && sampleCount < rSamples.length) {
                     int c = dsArgb[idx];
-                    rSamples[sampleCount] = (c >> 16) & 0xFF;
-                    gSamples[sampleCount] = (c >> 8) & 0xFF;
-                    bSamples[sampleCount] = c & 0xFF;
-                    sampleCount++;
+                    int r = (c >> 16) & 0xFF;
+                    int g = (c >> 8) & 0xFF;
+                    int b = c & 0xFF;
+                    // Exclude yellow placement-grid overlay lines from turf median estimate
+                    if (!isYellowGridPixel(r, g, b)) {
+                        rSamples[sampleCount] = r;
+                        gSamples[sampleCount] = g;
+                        bSamples[sampleCount] = b;
+                        sampleCount++;
+                    }
                 }
             }
         }
@@ -2237,8 +2461,9 @@ public final class FroggyCore {
         int mid = sampleCount / 2;
         int gr = rSamples[mid], gg = gSamples[mid], gb = bSamples[mid];
 
-        boolean[] fgMask = new boolean[dsW * dsH];
-        List<Integer> fgPts = new ArrayList<>();
+        // 1. Raw salient foreground threshold (36.0 captures pastel flowers, lanterns, bushes, & statues)
+        boolean[] rawFg = new boolean[dsW * dsH];
+        boolean[] isYellow = new boolean[dsW * dsH];
         for (int dy = y1; dy < y2; dy++) {
             int row = dy * dsW;
             for (int dx = x1; dx < x2; dx++) {
@@ -2249,35 +2474,87 @@ public final class FroggyCore {
                 int g = (c >> 8) & 0xFF;
                 int b = c & 0xFF;
                 double d = Math.sqrt((r - gr) * (r - gr) + (g - gg) * (g - gg) + (b - gb) * (b - gb));
-                if (d > 52.0) {
+                if (d > 36.0) {
+                    rawFg[idx] = true;
+                    if (isYellowGridPixel(r, g, b)) {
+                        isYellow[idx] = true;
+                    }
+                }
+            }
+        }
+
+        // 2. 1-pass 3x3 morphological opening: erases thin 1-4px yellow placement-grid lines
+        //    so grid lines NEVER bridge separate ornamentals into 1 giant blob, while preserving
+        //    solid ornamentals (including gold/yellow flowers with >= 7/8 solid interior neighbors).
+        boolean[] eroded = new boolean[dsW * dsH];
+        for (int dy = y1 + 1; dy < y2 - 1; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1 + 1; dx < x2 - 1; dx++) {
+                int idx = row + dx;
+                if (!rawFg[idx]) continue;
+                int nb = 0;
+                if (rawFg[idx - 1]) nb++;
+                if (rawFg[idx + 1]) nb++;
+                if (rawFg[idx - dsW]) nb++;
+                if (rawFg[idx + dsW]) nb++;
+                if (rawFg[idx - dsW - 1]) nb++;
+                if (rawFg[idx - dsW + 1]) nb++;
+                if (rawFg[idx + dsW - 1]) nb++;
+                if (rawFg[idx + dsW + 1]) nb++;
+                int req = isYellow[idx] ? 7 : 5;
+                if (nb >= req) {
+                    eroded[idx] = true;
+                }
+            }
+        }
+
+        boolean[] fgMask = new boolean[dsW * dsH];
+        List<Integer> fgPts = new ArrayList<>();
+        for (int dy = y1 + 1; dy < y2 - 1; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1 + 1; dx < x2 - 1; dx++) {
+                int idx = row + dx;
+                if (!rawFg[idx]) continue;
+                boolean keep = eroded[idx];
+                if (!keep && !isYellow[idx]) {
+                    keep = eroded[idx - 1] || eroded[idx + 1] || eroded[idx - dsW] || eroded[idx + dsW];
+                } else if (!keep) {
+                    // For yellow pixels, only dilate if adjacent to an eroded yellow pixel (solid gold flower edge)
+                    keep = (eroded[idx - 1] && isYellow[idx - 1])
+                            || (eroded[idx + 1] && isYellow[idx + 1])
+                            || (eroded[idx - dsW] && isYellow[idx - dsW])
+                            || (eroded[idx + dsW] && isYellow[idx + dsW]);
+                }
+                if (keep) {
                     fgMask[idx] = true;
                     fgPts.add(idx);
                 }
             }
         }
 
+        // 3. 4-connected BFS with large multi-item blob subdivision
         boolean[] visited = new boolean[dsW * dsH];
         List<DetectedIslandItem> blobs = new ArrayList<>();
         ArrayDeque<Integer> q = new ArrayDeque<>();
+        int dsArea = ds * ds;
+        int minCompOrigArea = 64;
+
         for (int seed : fgPts) {
             if (visited[seed]) continue;
             visited[seed] = true;
             q.clear();
             q.add(seed);
-            int compCount = 0;
-            double sumX = 0.0, sumY = 0.0;
-            double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+            List<Integer> compIdx = new ArrayList<>();
+            int minX = dsW, maxX = 0, minY = dsH, maxY = 0;
             while (!q.isEmpty()) {
                 int cur = q.poll();
                 int cx = cur % dsW;
                 int cy = cur / dsW;
-                int c = dsArgb[cur];
-                compCount++;
-                sumX += cx;
-                sumY += cy;
-                sumR += (c >> 16) & 0xFF;
-                sumG += (c >> 8) & 0xFF;
-                sumB += c & 0xFF;
+                compIdx.add(cur);
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
 
                 if (cx + 1 < x2 && fgMask[cur + 1] && !visited[cur + 1]) {
                     visited[cur + 1] = true;
@@ -2296,13 +2573,32 @@ public final class FroggyCore {
                     q.add(cur - dsW);
                 }
             }
-            if (compCount < 4) continue;
-            double meanX = (sumX / compCount) * ds;
-            double meanY = (sumY / compCount) * ds;
-            double[] uv = profile.screenToIsland(meanX, meanY);
-            String colFam = classifyRgbFamily(sumR / compCount, sumG / compCount, sumB / compCount);
-            double estRad = Math.max(0.055, Math.min(0.105, 0.048 + Math.sqrt(compCount) * 0.0045));
-            blobs.add(new DetectedIslandItem(meanX, meanY, uv[0], uv[1], colFam, estRad, compCount));
+
+            int compCount = compIdx.size();
+            int origArea = compCount * dsArea;
+            if (origArea < minCompOrigArea) continue;
+
+            double spanW = (maxX - minX + 1) * ds;
+            double spanH = (maxY - minY + 1) * ds;
+            double splitCellPx = Math.max(58.0, profile.width * 0.065);
+
+            if (Math.max(spanW, spanH) > splitCellPx * 1.65 && origArea > 6400) {
+                // Split touching adjacent ornamentals into occupied local cells
+                Map<Long, List<Integer>> cells = new LinkedHashMap<>();
+                for (int pxIdx : compIdx) {
+                    int gx = (int) (((pxIdx % dsW) * ds) / splitCellPx);
+                    int gy = (int) (((pxIdx / dsW) * ds) / splitCellPx);
+                    long key = (((long) gx) << 32) | (gy & 0xFFFFFFFFL);
+                    cells.computeIfAbsent(key, k -> new ArrayList<>()).add(pxIdx);
+                }
+                int minSubArea = Math.max(4, 56 / dsArea);
+                for (List<Integer> sub : cells.values()) {
+                    if (sub.size() < minSubArea) continue;
+                    addIslandBlobFromPixels(sub, dsArgb, dsW, ds, profile, blobs);
+                }
+            } else {
+                addIslandBlobFromPixels(compIdx, dsArgb, dsW, ds, profile, blobs);
+            }
         }
 
         blobs.sort((a, b) -> Integer.compare(b.pixelArea, a.pixelArea));
@@ -2310,6 +2606,31 @@ public final class FroggyCore {
             return new ArrayList<>(blobs.subList(0, maxItems));
         }
         return blobs;
+    }
+
+    private static void addIslandBlobFromPixels(
+            List<Integer> pixels, int[] dsArgb, int dsW, int ds,
+            IslandProfile profile, List<DetectedIslandItem> out) {
+        int cnt = pixels.size();
+        double sumX = 0.0, sumY = 0.0, sumR = 0.0, sumG = 0.0, sumB = 0.0;
+        for (int idx : pixels) {
+            int cx = idx % dsW;
+            int cy = idx / dsW;
+            int c = dsArgb[idx];
+            sumX += cx;
+            sumY += cy;
+            sumR += (c >> 16) & 0xFF;
+            sumG += (c >> 8) & 0xFF;
+            sumB += c & 0xFF;
+        }
+        double meanX = (sumX / cnt) * ds;
+        double meanY = (sumY / cnt) * ds;
+        double[] uv = profile.screenToIsland(meanX, meanY);
+        if (!profile.isValidSpot(uv[0], uv[1], 0.015, 0.005)) return;
+        String colFam = classifyRgbFamily(sumR / cnt, sumG / cnt, sumB / cnt);
+        double normArea = cnt * (ds / 4.0) * (ds / 4.0);
+        double estRad = Math.max(0.055, Math.min(0.105, 0.048 + Math.sqrt(Math.max(1.0, normArea)) * 0.0045));
+        out.add(new DetectedIslandItem(meanX, meanY, uv[0], uv[1], colFam, estRad, cnt * ds * ds));
     }
 
     public static VisionScanResult scanDownsampledArgb(

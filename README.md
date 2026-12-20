@@ -4,15 +4,15 @@
 
 ---
 
-## Easiest Option: 1-Tap Native Pixel App (`v2.0.0` APK — Recommended!)
+## Easiest Option: 1-Tap Native Pixel App (`v2.1.0` APK — Recommended!)
 
 **Zero Android Terminal commands. Zero Wireless Debugging. Zero ports, IPs, Split Screen, or QR codes.**
 
-1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.0.0.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.0.0.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
-2. Open **Froggy Geo Studio** and complete the guided **3-button one-time Accessibility setup** right inside the app (unlocks Android's sideloaded *Restricted setting* lock once).
+1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.1.0.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.1.0.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
+2. Open **Froggy Geo Studio**, tap **`⚡ Prevent 1-Min Auto-Disable`** (1-tap Unrestricted Battery popup), and complete the guided **3-button one-time Accessibility setup** right inside the app (leave *Shortcut* OFF so Android's dot doesn't toggle it off).
 3. Pick any of the **7 geometric patterns** (`Concentric Mandala`, `Golden Fibonacci Spiral`, `Hexagonal Honeycomb`, `French Courtyard Diamond`, `Star & Polar Rose`, `Nested Heart`, or `4-Quadrant Themed Zones`) and tap **`▶ AUTO-OPEN FROGGY'S WORLD & ORGANIZE MY ITEMS`**.
-4. The app automatically launches Google Weather → taps Froggy's World's Play button → opens the placement grid → detects your owned island & inventory drawer ornamentals → executes seed-safe 3-stage hold-and-glide drags around Stash!
-5. **Instant Emergency Stop:** Swipe Home anytime or tap **`STOP AUTOPILOT`** in your notification bar to halt immediately. 100% offline on-device with zero network permissions.
+4. A live **Floating HUD Bar** appears at the top of *Froggy's World* showing live progress and automatically keeping your screen awake while organizing (then releases stay-awake when done). The grid-immune vision engine scans all placed island items and multi-page owned drawer cards without closing an already-open inventory!
+5. **Instant Emergency Stop:** Tap **`■ Stop`** on the floating bar, swipe Home anytime, or tap **`STOP`** in your notification bar. 100% offline on-device with zero network permissions.
 
 ### Building the Android APK from Source
 ```bash
@@ -40,11 +40,11 @@ The self-contained zero-sudo script caches portable OpenJDK 17 + Android SDK 34 
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.0.0`)
+### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.1.0`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.0.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
+curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.1.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
 ```
 
 1. Tap the top-right **Port Control** icon in Terminal to allow port **`8765`**.

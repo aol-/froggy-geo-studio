@@ -11,18 +11,31 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.ColorSpace;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.HardwareBuffer;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.TypedValue;
 import android.view.Display;
+import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -44,10 +57,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Native Android AccessibilityService autopilot for Google's Froggy's World.
- * Runs 100% locally on the Pixel with zero Wireless Debugging, zero ADB, zero QR codes,
- * and zero network traffic. Uses API 30+ takeScreenshot() + 3-stage continueStroke()
- * dispatchGesture() + continuous foreground allowlist emergency-stop monitoring.
+ * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.1.0).
+ * - Zero Wireless Debugging, zero ADB, zero QR codes, zero network traffic.
+ * - Off-main-thread API 30+ takeScreenshot() at downsample=2 (no main-thread ANR).
+ * - Compact TYPE_ACCESSIBILITY_OVERLAY Floating Live HUD with FLAG_KEEP_SCREEN_ON
+ *   + timed PARTIAL_WAKE_LOCK while organizing (releases automatically when done).
+ * - Smart already-open inventory detection + grid-immune island & drawer vision.
+ * - Non-zero-length 3-stage continueStroke() WebGL drags with single-stroke fallback.
  *
  * License: GPL-3.0-or-later
  */
@@ -79,15 +95,23 @@ public class FroggyAccessibilityService extends AccessibilityService {
         public final int symmetry;
         public final String plane; // island, screen
         public final int drawerPages;
+        public final int maxDrawerItems;
         public final boolean skipLaunch;
 
-        public RunConfig(String pattern, String mode, int symmetry, String plane, int drawerPages, boolean skipLaunch) {
+        public RunConfig(
+                String pattern, String mode, int symmetry, String plane,
+                int drawerPages, int maxDrawerItems, boolean skipLaunch) {
             this.pattern = pattern;
             this.mode = mode;
             this.symmetry = symmetry;
             this.plane = plane;
             this.drawerPages = Math.max(1, Math.min(6, drawerPages));
+            this.maxDrawerItems = Math.max(0, Math.min(36, maxDrawerItems));
             this.skipLaunch = skipLaunch;
+        }
+
+        public RunConfig withSkipLaunch(boolean skip) {
+            return new RunConfig(pattern, mode, symmetry, plane, drawerPages, maxDrawerItems, skip);
         }
     }
 
@@ -95,13 +119,29 @@ public class FroggyAccessibilityService extends AccessibilityService {
     private static final AtomicBoolean running = new AtomicBoolean(false);
     private static final AtomicBoolean cancelRequested = new AtomicBoolean(false);
     private static volatile String currentHeadline = "Ready";
+    private static volatile boolean showFloatingHudPref = true;
+    private static volatile boolean hudDismissedByUser = false;
+    private static volatile RunConfig defaultRunConfig = new RunConfig("concentric", "auto", 6, "island", 3, 12, false);
+
     private static final List<String> logBuffer = Collections.synchronizedList(new ArrayList<>());
     private static final CopyOnWriteArrayList<StatusListener> listeners = new CopyOnWriteArrayList<>();
 
     private volatile String lastEventPackage = "";
     private volatile long lastScreenshotMs = 0L;
     private ExecutorService workerExecutor;
+    private ExecutorService screenshotExecutor;
     private NotificationManager notificationManager;
+    private WindowManager windowManager;
+    private Handler mainHandler;
+
+    // Floating HUD Overlay (TYPE_ACCESSIBILITY_OVERLAY + FLAG_KEEP_SCREEN_ON while running)
+    private LinearLayout hudView;
+    private TextView hudStatusText;
+    private Button hudActionBtn;
+    private WindowManager.LayoutParams hudParams;
+    private boolean hudAttached = false;
+    private boolean hudKeepScreenOn = false;
+    private Runnable clearKeepScreenOnTask;
 
     private final BroadcastReceiver stopReceiver = new BroadcastReceiver() {
         @Override
@@ -122,6 +162,21 @@ public class FroggyAccessibilityService extends AccessibilityService {
 
     public static String getCurrentHeadline() {
         return currentHeadline;
+    }
+
+    public static boolean isShowFloatingHudEnabled() {
+        return showFloatingHudPref;
+    }
+
+    public static void setShowFloatingHudEnabled(boolean enabled) {
+        showFloatingHudPref = enabled;
+        if (enabled) hudDismissedByUser = false;
+        FroggyAccessibilityService svc = activeInstance;
+        if (svc != null) svc.refreshHudOnMainThread();
+    }
+
+    public static void setDefaultRunConfig(RunConfig cfg) {
+        if (cfg != null) defaultRunConfig = cfg;
     }
 
     public static List<String> getLogsSnapshot() {
@@ -161,6 +216,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
             } catch (Throwable ignored) {
             }
         }
+        FroggyAccessibilityService svc = activeInstance;
+        if (svc != null) svc.refreshHudOnMainThread();
     }
 
     public static boolean startAutopilot(RunConfig config) {
@@ -173,8 +230,10 @@ public class FroggyAccessibilityService extends AccessibilityService {
             emitStatus("Already running", "Autopilot is already in progress.");
             return false;
         }
+        if (config != null) defaultRunConfig = config;
+        hudDismissedByUser = false;
         cancelRequested.set(false);
-        svc.launchRunAsync(config);
+        svc.launchRunAsync(config != null ? config : defaultRunConfig);
         return true;
     }
 
@@ -187,7 +246,10 @@ public class FroggyAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         activeInstance = this;
+        mainHandler = new Handler(Looper.getMainLooper());
+        windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         workerExecutor = Executors.newSingleThreadExecutor();
+        screenshotExecutor = Executors.newSingleThreadExecutor();
         notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         createNotificationChannel();
 
@@ -197,15 +259,21 @@ public class FroggyAccessibilityService extends AccessibilityService {
         } else {
             registerReceiver(stopReceiver, filter);
         }
-        emitStatus("Autopilot Ready", "Accessibility service connected and ready.");
+
+        mainHandler.post(this::ensureHudAttached);
+        emitStatus("Autopilot Ready", "Accessibility service connected (v2.1.0).");
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event != null && event.getPackageName() != null) {
             String pkg = event.getPackageName().toString();
-            if (!pkg.isEmpty() && !"android".equals(pkg)) {
+            if (!pkg.isEmpty() && !"android".equals(pkg) && !"com.android.systemui".equals(pkg)) {
+                boolean changed = !pkg.equals(lastEventPackage);
                 lastEventPackage = pkg;
+                if (changed) {
+                    refreshHudOnMainThread();
+                }
             }
         }
     }
@@ -224,14 +292,213 @@ public class FroggyAccessibilityService extends AccessibilityService {
             unregisterReceiver(stopReceiver);
         } catch (Throwable ignored) {
         }
+        if (mainHandler != null) {
+            mainHandler.post(this::detachHud);
+        }
+        FroggyKeepAliveService.stopSafely(this);
         cancelStatusNotification();
         if (workerExecutor != null) {
             workerExecutor.shutdownNow();
             workerExecutor = null;
         }
+        if (screenshotExecutor != null) {
+            screenshotExecutor.shutdownNow();
+            screenshotExecutor = null;
+        }
         emitStatus("Service disconnected", "Accessibility service stopped.");
         super.onDestroy();
     }
+
+    // -------------------------------------------------------------------------
+    // Floating Live HUD Overlay (TYPE_ACCESSIBILITY_OVERLAY + FLAG_KEEP_SCREEN_ON)
+    // -------------------------------------------------------------------------
+
+    private int dp(int v) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+    }
+
+    private GradientDrawable pillDrawable(int fillColor, int strokeColor, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
+        return d;
+    }
+
+    private void ensureHudAttached() {
+        if (hudAttached || windowManager == null) return;
+        try {
+            hudView = new LinearLayout(this);
+            hudView.setOrientation(LinearLayout.HORIZONTAL);
+            hudView.setGravity(Gravity.CENTER_VERTICAL);
+            hudView.setBackground(pillDrawable(Color.parseColor("#E6071D17"), Color.parseColor("#10B981"), 22));
+            hudView.setPadding(dp(12), dp(6), dp(8), dp(6));
+
+            hudStatusText = new TextView(this);
+            hudStatusText.setText("🐸 Froggy Ready");
+            hudStatusText.setTextColor(Color.parseColor("#ECFDF5"));
+            hudStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            hudStatusText.setTypeface(Typeface.DEFAULT_BOLD);
+            hudStatusText.setMaxLines(1);
+            hudStatusText.setMaxWidth(dp(185));
+            hudView.addView(hudStatusText);
+
+            hudActionBtn = new Button(this);
+            hudActionBtn.setText("▶ Run");
+            hudActionBtn.setAllCaps(false);
+            hudActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            hudActionBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            hudActionBtn.setTextColor(Color.parseColor("#04231A"));
+            hudActionBtn.setBackground(pillDrawable(Color.parseColor("#10B981"), 0, 14));
+            hudActionBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+            hudActionBtn.setMinHeight(dp(30));
+            hudActionBtn.setMinimumHeight(dp(30));
+            hudActionBtn.setMinWidth(dp(56));
+            hudActionBtn.setMinimumWidth(dp(56));
+            LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            actLp.leftMargin = dp(8);
+            hudActionBtn.setLayoutParams(actLp);
+            hudActionBtn.setOnClickListener(v -> {
+                if (running.get()) {
+                    requestStop("Stopped from floating bar.");
+                } else {
+                    String fg = getActiveApplicationPackage();
+                    boolean inGame = isAllowedFroggyPackage(fg);
+                    RunConfig cfg = defaultRunConfig.withSkipLaunch(inGame);
+                    startAutopilot(cfg);
+                }
+            });
+            hudView.addView(hudActionBtn);
+
+            Button hideBtn = new Button(this);
+            hideBtn.setText("✕");
+            hideBtn.setAllCaps(false);
+            hideBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            hideBtn.setTextColor(Color.parseColor("#9CA3AF"));
+            hideBtn.setBackground(pillDrawable(Color.parseColor("#18362E"), 0, 14));
+            hideBtn.setPadding(dp(7), dp(4), dp(7), dp(4));
+            hideBtn.setMinHeight(dp(30));
+            hideBtn.setMinimumHeight(dp(30));
+            hideBtn.setMinWidth(dp(30));
+            hideBtn.setMinimumWidth(dp(30));
+            LinearLayout.LayoutParams hideLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            hideLp.leftMargin = dp(6);
+            hideBtn.setLayoutParams(hideLp);
+            hideBtn.setOnClickListener(v -> {
+                hudDismissedByUser = true;
+                refreshHudOnMainThread();
+            });
+            hudView.addView(hideBtn);
+
+            hudParams = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+            );
+            hudParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            hudParams.y = dp(42);
+            hudView.setVisibility(View.GONE);
+            windowManager.addView(hudView, hudParams);
+            hudAttached = true;
+            refreshHudNow();
+        } catch (Throwable ignored) {
+            hudAttached = false;
+        }
+    }
+
+    private void detachHud() {
+        if (!hudAttached || windowManager == null || hudView == null) return;
+        try {
+            windowManager.removeViewImmediate(hudView);
+        } catch (Throwable ignored) {
+        }
+        hudAttached = false;
+        hudView = null;
+        hudParams = null;
+    }
+
+    private void refreshHudOnMainThread() {
+        if (mainHandler != null) {
+            mainHandler.post(this::refreshHudNow);
+        }
+    }
+
+    private void refreshHudNow() {
+        if (!hudAttached || hudView == null || hudParams == null || windowManager == null) return;
+        boolean isRun = running.get();
+        String fg = lastEventPackage;
+        boolean inFroggy = isAllowedFroggyPackage(fg);
+        boolean shouldShow = isRun || (showFloatingHudPref && !hudDismissedByUser && inFroggy);
+
+        hudView.setVisibility(shouldShow ? View.VISIBLE : View.GONE);
+
+        String shortHead = currentHeadline != null ? currentHeadline : "Ready";
+        if (shortHead.length() > 26) shortHead = shortHead.substring(0, 25) + "…";
+        hudStatusText.setText((isRun ? "⚡ " : "🐸 ") + shortHead);
+
+        if (isRun) {
+            hudActionBtn.setText("■ Stop");
+            hudActionBtn.setTextColor(Color.WHITE);
+            hudActionBtn.setBackground(pillDrawable(Color.parseColor("#EF4444"), 0, 14));
+        } else {
+            hudActionBtn.setText("▶ Run");
+            hudActionBtn.setTextColor(Color.parseColor("#04231A"));
+            hudActionBtn.setBackground(pillDrawable(Color.parseColor("#10B981"), 0, 14));
+        }
+
+        if (isRun && clearKeepScreenOnTask != null && mainHandler != null) {
+            mainHandler.removeCallbacks(clearKeepScreenOnTask);
+            clearKeepScreenOnTask = null;
+        }
+        updateKeepScreenOnFlag(isRun || hudKeepScreenOn);
+    }
+
+    private void updateKeepScreenOnFlag(boolean keepOn) {
+        if (!hudAttached || hudView == null || hudParams == null || windowManager == null) return;
+        int desiredFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | (keepOn ? WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON : 0);
+        if (hudParams.flags != desiredFlags) {
+            hudParams.flags = desiredFlags;
+            try {
+                windowManager.updateViewLayout(hudView, hudParams);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void setHudHiddenForScreenshot(boolean hidden) {
+        if (!hudAttached || hudView == null || mainHandler == null) return;
+        CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                if (hudView != null) {
+                    if (hidden) {
+                        hudView.setVisibility(View.INVISIBLE);
+                    } else {
+                        refreshHudNow();
+                    }
+                }
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(400, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Notifications
+    // -------------------------------------------------------------------------
 
     private void createNotificationChannel() {
         if (notificationManager == null) return;
@@ -277,7 +544,6 @@ public class FroggyAccessibilityService extends AccessibilityService {
             }
             notificationManager.notify(NOTIF_ID, b.build());
         } catch (SecurityException ignored) {
-            // POST_NOTIFICATIONS not granted; autopilot still functions safely
         } catch (Throwable ignored) {
         }
     }
@@ -302,6 +568,20 @@ public class FroggyAccessibilityService extends AccessibilityService {
             workerExecutor = exec;
         }
         exec.execute(() -> {
+            PowerManager.WakeLock wakeLock = null;
+            hudKeepScreenOn = true;
+            refreshHudOnMainThread();
+            FroggyKeepAliveService.startSafely(this, "Organizing " + cfg.pattern + " layout (screen awake)...");
+
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FroggyGeoStudio:AutopilotWake");
+                    wakeLock.acquire(10 * 60 * 1000L); // 10 min safety cap
+                }
+            } catch (Throwable ignored) {
+            }
+
             try {
                 runAutopilotPipeline(cfg);
             } catch (SafetyStopException sse) {
@@ -313,6 +593,23 @@ public class FroggyAccessibilityService extends AccessibilityService {
                 postStatusNotification("Froggy Autopilot Error", msg, false);
             } finally {
                 running.set(false);
+                if (wakeLock != null && wakeLock.isHeld()) {
+                    try {
+                        wakeLock.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                FroggyKeepAliveService.stopSafely(this);
+                // Keep screen awake 15s so user can read final status pill, then release FLAG_KEEP_SCREEN_ON
+                if (mainHandler != null) {
+                    clearKeepScreenOnTask = () -> {
+                        hudKeepScreenOn = false;
+                        updateKeepScreenOnFlag(running.get());
+                    };
+                    mainHandler.postDelayed(clearKeepScreenOnTask, 15000L);
+                } else {
+                    hudKeepScreenOn = false;
+                }
                 emitStatus(currentHeadline, null);
             }
         });
@@ -374,7 +671,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             if (root != null && root.getPackageName() != null) {
                 String p = root.getPackageName().toString();
-                if (!p.isEmpty() && !"com.android.systemui".equals(p)) {
+                if (!p.isEmpty() && !"com.android.systemui".equals(p) && !getPackageName().equals(p)) {
                     return p;
                 }
             }
@@ -387,7 +684,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
                     if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive()) {
                         AccessibilityNodeInfo r = w.getRoot();
                         if (r != null && r.getPackageName() != null) {
-                            return r.getPackageName().toString();
+                            String p = r.getPackageName().toString();
+                            if (!getPackageName().equals(p)) return p;
                         }
                     }
                 }
@@ -402,18 +700,25 @@ public class FroggyAccessibilityService extends AccessibilityService {
         int w = sz[0], h = sz[1];
         FroggyCore.IslandProfile profile = FroggyCore.buildDeviceProfile(w, h);
 
-        emitStatus("Starting (" + cfg.pattern + ")",
-                "Screen " + w + "x" + h + " | pattern=" + cfg.pattern + " | mode=" + cfg.mode + " | plane=" + cfg.plane);
-        postStatusNotification("Froggy Autopilot Running", "Preparing " + cfg.pattern + " layout...", true);
+        emitStatus("Starting " + cfg.pattern,
+                "Screen " + w + "x" + h + " | pattern=" + cfg.pattern + " | mode=" + cfg.mode
+                        + " | maxDrawer=" + cfg.maxDrawerItems);
+        postStatusNotification("Froggy Autopilot Running", "Preparing " + cfg.pattern + " layout (screen stays awake)...", true);
 
         if (!cfg.skipLaunch) {
             autoOpenFroggysWorld(w, h);
         } else {
-            for (int sec = 4; sec >= 1; sec--) {
-                String msg = "Switch to Froggy's World now... starting in " + sec + "s";
-                emitStatus(msg, sec == 4 ? msg : null);
-                postStatusNotification("Switch to Froggy's World", msg, true);
-                sleepSafe(1000L, false);
+            // If triggered from Floating HUD already inside Froggy's World, no 4s wait needed!
+            String fgNow = getActiveApplicationPackage();
+            if (!isAllowedFroggyPackage(fgNow)) {
+                for (int sec = 4; sec >= 1; sec--) {
+                    String msg = "Switch to Froggy's World... " + sec + "s";
+                    emitStatus(msg, sec == 4 ? msg : null);
+                    postStatusNotification("Switch to Froggy's World", msg, true);
+                    sleepSafe(1000L, false);
+                }
+            } else {
+                sleepSafe(400L, true);
             }
         }
 
@@ -427,54 +732,107 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
         checkContinue(true);
 
-        // Step 2: Open bottom-left placement grid & owned items drawer
-        double[] gridBtn = findPlacementGridButton(w, h);
-        emitStatus("Opening placement grid",
-                String.format(Locale.US, "Tapping bottom-left grid/box button at (%.0f, %.0f)...", gridBtn[0], gridBtn[1]));
-        postStatusNotification("Froggy Autopilot", "Opening placement grid & scanning owned items...", true);
-        tapSync((float) gridBtn[0], (float) gridBtn[1], w, h);
-        sleepSafe(1500L, true);
-
-        // Step 3: Capture screenshot & scan island + drawer items
-        emitStatus("Scanning owned items...", "Capturing live Froggy's World frame...");
-        CapturedFrame frame = captureScreenDownsampled(4);
-        if (frame == null) {
-            throw new IllegalStateException("Could not capture screen via AccessibilityService. Ensure Android screen is unlocked.");
+        // Step 2: Capture initial frame BEFORE touching grid button to check if drawer is already open!
+        emitStatus("Scanning island...", "Capturing high-res frame (ds=2) before toggling grid...");
+        CapturedFrame frame1 = captureScreenDownsampled(2);
+        if (frame1 == null) {
+            throw new IllegalStateException("Could not capture screen. Ensure phone is unlocked.");
         }
 
         boolean scanIsland = "auto".equals(cfg.mode) || "island".equals(cfg.mode);
         boolean scanDrawer = "auto".equals(cfg.mode) || "drawer".equals(cfg.mode);
-        FroggyCore.VisionScanResult scan = FroggyCore.scanDownsampledArgb(
-                frame.dsArgb, frame.dsW, frame.dsH, frame.downsample, profile, scanIsland, scanDrawer);
-        profile = scan.calibratedProfile;
 
-        if (scan.houseCalibrated) {
-            emitStatus("Calibrated island",
-                    String.format(Locale.US, "Auto-calibrated Mushroom House at (%.2f, %.2f)", profile.house.u, profile.house.v));
+        boolean drawerAlreadyOpen = FroggyCore.isInventoryDrawerOpenDownsampled(
+                frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile);
+
+        List<FroggyCore.DetectedIslandItem> detectedIsland;
+        List<FroggyCore.DetectedDrawerSlot> detectedDrawer;
+        CapturedFrame lastDrawerFrame;
+
+        if (!drawerAlreadyOpen) {
+            // Best case: frame1 is 100% grid-free! Extract Mushroom House + island items cleanly first.
+            FroggyCore.VisionScanResult cleanScan = FroggyCore.scanDownsampledArgb(
+                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, scanIsland, false);
+            profile = cleanScan.calibratedProfile;
+            detectedIsland = cleanScan.islandItems;
+            if (cleanScan.houseCalibrated) {
+                emitStatus("Calibrated House",
+                        String.format(Locale.US, "Mushroom House calibrated at (%.2f, %.2f)", profile.house.u, profile.house.v));
+            }
+
+            // Now tap bottom-left placement grid button to open edit mode + inventory drawer
+            double[] gridBtn = findPlacementGridButton(w, h);
+            emitStatus("Opening inventory...",
+                    String.format(Locale.US, "Tapping placement grid button at (%.0f, %.0f)...", gridBtn[0], gridBtn[1]));
+            tapSync((float) gridBtn[0], (float) gridBtn[1], w, h);
+            sleepSafe(1500L, true);
+
+            CapturedFrame frame2 = captureScreenDownsampled(2);
+            if (frame2 == null) frame2 = frame1;
+
+            boolean opened = FroggyCore.isInventoryDrawerOpenDownsampled(
+                    frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile)
+                    || FroggyCore.meanRegionDiffDownsampled(
+                    frame1.dsArgb, frame2.dsArgb, frame1.dsW, frame1.dsH, 0.12, 0.74, 0.88, 0.92) > 10.0;
+
+            if (!opened) {
+                emitStatus("Retrying grid button...", "Trying alternate bottom-left box position above nav bar...");
+                tapSync((float) (w * 0.11), (float) (h * 0.875), w, h);
+                sleepSafe(1400L, true);
+                CapturedFrame retryFrame = captureScreenDownsampled(2);
+                if (retryFrame != null) frame2 = retryFrame;
+            }
+
+            lastDrawerFrame = frame2;
+            detectedDrawer = scanDrawer
+                    ? FroggyCore.detectDrawerSlotsDownsampled(
+                    frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile, 5)
+                    : Collections.emptyList();
+        } else {
+            // Inventory drawer is ALREADY open — do NOT tap grid button (which would close it)!
+            emitStatus("Inventory already open", "Drawer detected open — scanning grid-immune island & drawer items...");
+            FroggyCore.VisionScanResult openScan = FroggyCore.scanDownsampledArgb(
+                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, scanIsland, scanDrawer);
+            profile = openScan.calibratedProfile;
+            detectedIsland = openScan.islandItems;
+            detectedDrawer = openScan.drawerSlots;
+            lastDrawerFrame = frame1;
+            if (openScan.houseCalibrated) {
+                emitStatus("Calibrated House",
+                        String.format(Locale.US, "Mushroom House calibrated at (%.2f, %.2f)", profile.house.u, profile.house.v));
+            }
         }
 
-        emitStatus("Found " + scan.islandItems.size() + " island + " + scan.drawerSlots.size() + " drawer items",
-                "Vision scan: " + scan.islandItems.size() + " placed island item(s), "
-                        + scan.drawerSlots.size() + " occupied drawer card(s) on page 1.");
+        emitStatus("Found " + detectedIsland.size() + " island + " + detectedDrawer.size() + " drawer",
+                "Vision scan: " + detectedIsland.size() + " placed island item(s), "
+                        + detectedDrawer.size() + " owned drawer card(s) visible on page 1.");
 
         List<FroggyCore.PlacedItem> placedItems = new ArrayList<>();
         Map<String, double[]> drawerSlotCoords = new HashMap<>();
 
         if (scanIsland) {
-            for (int i = 0; i < scan.islandItems.size(); i++) {
-                FroggyCore.DetectedIslandItem blob = scan.islandItems.get(i);
+            for (int i = 0; i < detectedIsland.size(); i++) {
+                FroggyCore.DetectedIslandItem blob = detectedIsland.get(i);
                 FroggyCore.ItemSpec spec = FroggyCore.syntheticVisionItem(i + 1, blob.colorFamily, blob.footprintRadius, true);
                 placedItems.add(new FroggyCore.PlacedItem("island_" + (i + 1), spec, true, blob.u, blob.v));
             }
         }
 
-        if (scanDrawer) {
-            for (int i = 0; i < scan.drawerSlots.size(); i++) {
-                FroggyCore.DetectedDrawerSlot card = scan.drawerSlots.get(i);
+        if (scanDrawer && !detectedDrawer.isEmpty()) {
+            int desiredDrawer = detectedDrawer.size();
+            if (cfg.drawerPages > 1 && detectedDrawer.size() >= 3 && cfg.maxDrawerItems > desiredDrawer) {
+                desiredDrawer = cfg.maxDrawerItems;
+            } else if (cfg.maxDrawerItems > 0 && desiredDrawer > cfg.maxDrawerItems) {
+                desiredDrawer = cfg.maxDrawerItems;
+            }
+            for (int i = 0; i < desiredDrawer; i++) {
+                FroggyCore.DetectedDrawerSlot card = detectedDrawer.get(i % detectedDrawer.size());
                 FroggyCore.ItemSpec spec = FroggyCore.syntheticVisionItem(i + 1, card.colorFamily, 0.065, false);
                 String uid = "drawer_" + (i + 1);
                 placedItems.add(new FroggyCore.PlacedItem(uid, spec, false, 0.0, 0.0));
-                drawerSlotCoords.put(uid, new double[] { card.screenX, card.screenY });
+                if (i < detectedDrawer.size()) {
+                    drawerSlotCoords.put(uid, new double[] { card.screenX, card.screenY });
+                }
             }
         }
 
@@ -493,13 +851,14 @@ public class FroggyAccessibilityService extends AccessibilityService {
                 "Solved %s: %d items, %d drags, %d cycles broken, %d Stash detours, 0 seeds reverted.",
                 cfg.pattern, plan.totalItems, plan.moves.size(), plan.cyclesBroken, plan.stashDetours
         );
-        emitStatus("Executing " + plan.moves.size() + " moves", planSummary);
+        emitStatus("Moving " + plan.moves.size() + " items", planSummary);
         postStatusNotification("Organizing Froggy's World", planSummary + " Swipe Home or tap STOP to cancel.", true);
 
         // Step 5: Execute live 3-stage hold-glide-settle drags with continuous safety checks
         int executed = 0;
         int drawerPageIdx = 0;
-        List<FroggyCore.DetectedDrawerSlot> currentDrawerSlots = new ArrayList<>(scan.drawerSlots);
+        boolean drawerExhausted = false;
+        List<FroggyCore.DetectedDrawerSlot> currentDrawerSlots = new ArrayList<>(detectedDrawer);
         boolean pannedNorth = false;
         double panShiftY = h * 0.16;
 
@@ -507,9 +866,41 @@ public class FroggyAccessibilityService extends AccessibilityService {
             FroggyCore.MoveStep mv = plan.moves.get(idx);
             checkContinue(true);
 
-            String progressText = "Move " + (idx + 1) + "/" + plan.moves.size() + " [" + mv.action + "] " + mv.itemName;
-            emitStatus(progressText, progressText + (mv.stashDetour ? " (Stash detour)" : ""));
-            postStatusNotification("Froggy Autopilot (" + (idx + 1) + "/" + plan.moves.size() + ")", progressText, true);
+            if ("PLACE_FROM_INVENTORY".equals(mv.action)) {
+                if (drawerExhausted) continue;
+
+                if (currentDrawerSlots.isEmpty()) {
+                    if (drawerPageIdx + 1 < cfg.drawerPages) {
+                        double drawerY = profile.bottomDrawerY + (h - profile.bottomDrawerY) * 0.42;
+                        emitStatus("Next drawer page...", "Swiping inventory drawer for more owned items...");
+                        swipeSync((float) (w * 0.84), (float) drawerY, (float) (w * 0.18), (float) drawerY, 400L, w, h);
+                        drawerPageIdx++;
+                        sleepSafe(550L, true);
+                        CapturedFrame nextFrame = captureScreenDownsampled(2);
+                        if (nextFrame != null) {
+                            double diff = FroggyCore.meanRegionDiffDownsampled(
+                                    lastDrawerFrame.dsArgb, nextFrame.dsArgb,
+                                    nextFrame.dsW, nextFrame.dsH, 0.06, 0.74, 0.94, 0.92);
+                            lastDrawerFrame = nextFrame;
+                            if (diff > 5.5) {
+                                currentDrawerSlots = new ArrayList<>(
+                                        FroggyCore.detectDrawerSlotsDownsampled(
+                                                nextFrame.dsArgb, nextFrame.dsW, nextFrame.dsH, nextFrame.downsample, profile, 5));
+                            }
+                        }
+                    }
+                    if (currentDrawerSlots.isEmpty()) {
+                        drawerExhausted = true;
+                        emitStatus("Drawer complete", "No more owned cards visible in drawer — finishing remaining moves.");
+                        continue;
+                    }
+                }
+            }
+
+            String progressText = (idx + 1) + "/" + plan.moves.size() + " " + cfg.pattern;
+            String logDetail = "Move " + (idx + 1) + "/" + plan.moves.size() + " [" + mv.action + "] " + mv.itemName;
+            emitStatus(progressText, logDetail + (mv.stashDetour ? " (Stash detour)" : ""));
+            postStatusNotification("Froggy Autopilot (" + (idx + 1) + "/" + plan.moves.size() + ")", logDetail, true);
 
             if (mv.panCameraNorthFirst && !pannedNorth) {
                 swipeSync((float) (w * 0.5), (float) (h * 0.60), (float) (w * 0.5), (float) (h * 0.60 - panShiftY), 380L, w, h);
@@ -524,28 +915,9 @@ public class FroggyAccessibilityService extends AccessibilityService {
             double yAdj = pannedNorth ? -panShiftY : 0.0;
 
             if ("PLACE_FROM_INVENTORY".equals(mv.action)) {
-                if (currentDrawerSlots.isEmpty() && drawerPageIdx + 1 < cfg.drawerPages) {
-                    double drawerY = profile.bottomDrawerY + (h - profile.bottomDrawerY) * 0.45;
-                    swipeSync((float) (w * 0.84), (float) drawerY, (float) (w * 0.18), (float) drawerY, 380L, w, h);
-                    drawerPageIdx++;
-                    sleepSafe(500L, true);
-                    CapturedFrame nextFrame = captureScreenDownsampled(4);
-                    if (nextFrame != null) {
-                        currentDrawerSlots = new ArrayList<>(
-                                FroggyCore.detectDrawerSlotsDownsampled(
-                                        nextFrame.dsArgb, nextFrame.dsW, nextFrame.dsH, nextFrame.downsample, profile, 5));
-                    }
-                }
-
-                double[] startPx;
-                if (!currentDrawerSlots.isEmpty()) {
-                    FroggyCore.DetectedDrawerSlot card = currentDrawerSlots.remove(0);
-                    startPx = new double[] { card.screenX, card.screenY };
-                } else if (drawerSlotCoords.containsKey(mv.uid)) {
-                    startPx = drawerSlotCoords.get(mv.uid);
-                } else {
-                    startPx = new double[] { w * 0.20, profile.bottomDrawerY + (h - profile.bottomDrawerY) * 0.45 };
-                }
+                // Pull right-to-left so removing a 1x card on the right never shifts cards to its left!
+                FroggyCore.DetectedDrawerSlot card = currentDrawerSlots.remove(currentDrawerSlots.size() - 1);
+                double[] startPx = new double[] { card.screenX, card.screenY };
 
                 double[] targetPx = mv.waypointsScreen.get(mv.waypointsScreen.size() - 1);
                 double[] pullMid = new double[] {
@@ -575,14 +947,13 @@ public class FroggyAccessibilityService extends AccessibilityService {
             swipeSync((float) (w * 0.5), (float) (h * 0.44), (float) (w * 0.5), (float) (h * 0.44 + panShiftY), 380L, w, h);
         }
 
-        String doneMsg = "Completed! Arranged " + plan.totalItems + " items into " + cfg.pattern
-                + " (" + executed + " drags, 0 seeds reverted).";
-        emitStatus("Done! (" + executed + " moves)", doneMsg);
+        String doneMsg = "Completed! Arranged " + executed + " moves into " + cfg.pattern + " (0 seeds reverted).";
+        emitStatus("Done! (" + executed + " moved)", doneMsg);
         postStatusNotification("Froggy's World Organized!", doneMsg, false);
     }
 
     private void autoOpenFroggysWorld(int w, int h) {
-        emitStatus("Opening Google Weather...", "Launching Google Search for 'weather'...");
+        emitStatus("Opening Weather...", "Launching Google Search for 'weather'...");
         postStatusNotification("Froggy Autopilot", "Launching Google Weather to open Froggy's World...", true);
 
         boolean launched = false;
@@ -606,10 +977,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
         for (int attempt = 0; attempt < 2; attempt++) {
             checkContinue(false);
 
-            // 1. Inspect live accessibility tree for Froggy's World Play button
             PlayButtonHit hit = findPlayButtonInTree(w, h);
             if (hit == null) {
-                // 2. Fallback: capture screenshot and detect vibrant-green Play badge on Weather card
                 CapturedFrame frame = captureScreenDownsampled(4);
                 if (frame != null) {
                     FroggyCore.GreenBadgeHit badge = FroggyCore.findGreenPlayBadgeDownsampled(
@@ -630,14 +999,14 @@ public class FroggyAccessibilityService extends AccessibilityService {
             }
 
             if (attempt == 0) {
-                emitStatus("Scrolling past search header...", "Weather Play icon not yet visible; scrolling down once...");
+                emitStatus("Scrolling Weather...", "Weather Play icon not yet visible; scrolling down once...");
                 swipeSync((float) (w * 0.5), (float) (h * 0.68), (float) (w * 0.5), (float) (h * 0.34), 380L, w, h);
                 sleepSafe(1600L, false);
             }
         }
 
-        emitStatus("Waiting for Froggy's World...",
-                "Play button was not auto-detected (Google Weather layout may vary). Continuing if Froggy's World is already visible...");
+        emitStatus("Waiting for island...",
+                "Play button was not auto-detected. Continuing if Froggy's World is already visible...");
         sleepSafe(1500L, false);
     }
 
@@ -771,7 +1140,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
     }
 
     // -------------------------------------------------------------------------
-    // API 30+ Rate-Limited Screenshot Capture (Zero HardwareBuffer Leaks)
+    // Off-Main-Thread API 30+ Rate-Limited Screenshot Capture (HUD Hidden)
     // -------------------------------------------------------------------------
 
     private static final class CapturedFrame {
@@ -794,6 +1163,12 @@ public class FroggyAccessibilityService extends AccessibilityService {
 
     private CapturedFrame captureScreenDownsampled(int downsample) {
         int ds = Math.max(1, downsample);
+        ExecutorService capExec = screenshotExecutor;
+        if (capExec == null || capExec.isShutdown()) {
+            capExec = Executors.newSingleThreadExecutor();
+            screenshotExecutor = capExec;
+        }
+
         for (int attempt = 0; attempt < 2; attempt++) {
             long sinceLast = SystemClock.elapsedRealtime() - lastScreenshotMs;
             if (lastScreenshotMs > 0L && sinceLast < 1180L) {
@@ -805,61 +1180,68 @@ public class FroggyAccessibilityService extends AccessibilityService {
             AtomicReference<CapturedFrame> outRef = new AtomicReference<>(null);
             AtomicInteger errRef = new AtomicInteger(0);
 
-            lastScreenshotMs = SystemClock.elapsedRealtime();
-            takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
-                @Override
-                public void onSuccess(ScreenshotResult screenshot) {
-                    HardwareBuffer hb = null;
-                    Bitmap hwBmp = null;
-                    Bitmap softBmp = null;
-                    try {
-                        hb = screenshot.getHardwareBuffer();
-                        ColorSpace cs = screenshot.getColorSpace();
-                        hwBmp = Bitmap.wrapHardwareBuffer(hb, cs);
-                        if (hwBmp != null) {
-                            softBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false);
-                            if (softBmp != null) {
-                                int origW = softBmp.getWidth();
-                                int origH = softBmp.getHeight();
-                                int dsW = (origW + ds - 1) / ds;
-                                int dsH = (origH + ds - 1) / ds;
-                                int[] dsBuf = new int[dsW * dsH];
-                                int[] rowBuf = new int[origW];
-                                int oy = 0;
-                                for (int y = 0; y < origH; y += ds) {
-                                    softBmp.getPixels(rowBuf, 0, origW, 0, y, origW, 1);
-                                    int base = oy * dsW;
-                                    int ox = 0;
-                                    for (int x = 0; x < origW; x += ds) {
-                                        dsBuf[base + ox] = rowBuf[x];
-                                        ox++;
-                                    }
-                                    oy++;
-                                }
-                                outRef.set(new CapturedFrame(dsBuf, dsW, dsH, origW, origH, ds));
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (softBmp != null) softBmp.recycle();
-                        if (hwBmp != null) hwBmp.recycle();
-                        if (hb != null) hb.close();
-                        latch.countDown();
-                    }
-                }
-
-                @Override
-                public void onFailure(int errorCode) {
-                    errRef.set(errorCode);
-                    latch.countDown();
-                }
-            });
+            setHudHiddenForScreenshot(true);
+            sleepSafe(85L, false);
 
             try {
-                latch.await(6, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new SafetyStopException("Screenshot interrupted.");
+                lastScreenshotMs = SystemClock.elapsedRealtime();
+                takeScreenshot(Display.DEFAULT_DISPLAY, capExec, new TakeScreenshotCallback() {
+                    @Override
+                    public void onSuccess(ScreenshotResult screenshot) {
+                        HardwareBuffer hb = null;
+                        Bitmap hwBmp = null;
+                        Bitmap softBmp = null;
+                        try {
+                            hb = screenshot.getHardwareBuffer();
+                            ColorSpace cs = screenshot.getColorSpace();
+                            hwBmp = Bitmap.wrapHardwareBuffer(hb, cs);
+                            if (hwBmp != null) {
+                                softBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false);
+                                if (softBmp != null) {
+                                    int origW = softBmp.getWidth();
+                                    int origH = softBmp.getHeight();
+                                    int dsW = (origW + ds - 1) / ds;
+                                    int dsH = (origH + ds - 1) / ds;
+                                    int[] dsBuf = new int[dsW * dsH];
+                                    int[] rowBuf = new int[origW];
+                                    int oy = 0;
+                                    for (int y = 0; y < origH; y += ds) {
+                                        softBmp.getPixels(rowBuf, 0, origW, 0, y, origW, 1);
+                                        int base = oy * dsW;
+                                        int ox = 0;
+                                        for (int x = 0; x < origW; x += ds) {
+                                            dsBuf[base + ox] = rowBuf[x];
+                                            ox++;
+                                        }
+                                        oy++;
+                                    }
+                                    outRef.set(new CapturedFrame(dsBuf, dsW, dsH, origW, origH, ds));
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            if (softBmp != null) softBmp.recycle();
+                            if (hwBmp != null) hwBmp.recycle();
+                            if (hb != null) hb.close();
+                            latch.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(int errorCode) {
+                        errRef.set(errorCode);
+                        latch.countDown();
+                    }
+                });
+
+                try {
+                    latch.await(6, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new SafetyStopException("Screenshot interrupted.");
+                }
+            } finally {
+                setHudHiddenForScreenshot(false);
             }
 
             if (outRef.get() != null) {
@@ -875,7 +1257,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
     }
 
     // -------------------------------------------------------------------------
-    // Native 3-Stage Gesture Dispatch (continueStroke() Hold -> Glide -> Settle)
+    // Native Non-Zero-Length 3-Stage Gesture Dispatch + Single-Stroke Fallback
     // -------------------------------------------------------------------------
 
     private static float clampCoord(double v, int maxDim) {
@@ -914,7 +1296,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
         float cy = clampCoord(y, h);
         Path p = new Path();
         p.moveTo(cx, cy);
-        p.lineTo(cx, cy);
+        p.lineTo(clampCoord(cx + 1.0, w), clampCoord(cy + 1.0, h));
         GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(p, 0L, 65L, false);
         dispatchGestureSync(new GestureDescription.Builder().addStroke(stroke).build(), 3000L);
     }
@@ -928,10 +1310,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * Executes a genuine continuous 3-stage WebGL drag:
-     *   Stage 1: 240ms stationary long-press hold to grab the ornamental (willContinue = true)
-     *   Stage 2: 520..1050ms continuous multi-waypoint glide along Stash-safe path (willContinue = true)
-     *   Stage 3: 90ms stationary settle & lift at target slot (willContinue = false)
+     * Continuous 3-stage WebGL drag with strictly non-zero path lengths (>= 2.1px) and exact
+     * endpoint continuity across stages, plus automatic single-stroke fallback on transient cancel.
      */
     private void holdAndGlideSync(List<double[]> waypointsPx, int w, int h) {
         if (waypointsPx == null || waypointsPx.size() < 2) return;
@@ -941,22 +1321,31 @@ public class FroggyAccessibilityService extends AccessibilityService {
         float xn = clampCoord(waypointsPx.get(waypointsPx.size() - 1)[0], w);
         float yn = clampCoord(waypointsPx.get(waypointsPx.size() - 1)[1], h);
 
-        // Stage 1: Stationary grab dwell (240ms)
+        float dirX = (xn >= x0) ? 1.5f : -1.5f;
+        float dirY = (yn >= y0) ? 1.5f : -1.5f;
+        float x0m = clampCoord(x0 + dirX, w);
+        float y0m = clampCoord(y0 + dirY, h);
+        float xnm = clampCoord(xn - dirX, w);
+        float ynm = clampCoord(yn - dirY, h);
+
+        // Stage 1: Non-zero micro-dwell grab (260ms, well inside 24px touchSlop)
         Path holdPath = new Path();
         holdPath.moveTo(x0, y0);
-        holdPath.lineTo(x0, y0);
-        GestureDescription.StrokeDescription stage1 = new GestureDescription.StrokeDescription(holdPath, 0L, 240L, true);
+        holdPath.lineTo(x0m, y0m);
+        GestureDescription.StrokeDescription stage1 = new GestureDescription.StrokeDescription(holdPath, 0L, 260L, true);
         if (!dispatchGestureSync(new GestureDescription.Builder().addStroke(stage1).build(), 3000L)) {
             checkContinue(true);
+            sleepSafe(220L, true);
+            singleStrokeFallbackDrag(waypointsPx, w, h);
             return;
         }
 
-        // Stage 2: Multi-waypoint smooth glide
+        // Stage 2: Smooth multi-waypoint glide starting identically at (x0m, y0m) -> ending at (xnm, ynm)
         Path glidePath = new Path();
-        glidePath.moveTo(x0, y0);
+        glidePath.moveTo(x0m, y0m);
         double totalPx = 0.0;
-        float prevX = x0, prevY = y0;
-        for (int i = 1; i < waypointsPx.size(); i++) {
+        float prevX = x0m, prevY = y0m;
+        for (int i = 1; i < waypointsPx.size() - 1; i++) {
             float wx = clampCoord(waypointsPx.get(i)[0], w);
             float wy = clampCoord(waypointsPx.get(i)[1], h);
             totalPx += Math.hypot(wx - prevX, wy - prevY);
@@ -964,18 +1353,42 @@ public class FroggyAccessibilityService extends AccessibilityService {
             prevX = wx;
             prevY = wy;
         }
-        long glideDurMs = Math.max(520L, Math.min(1050L, (long) (totalPx * 0.65)));
+        totalPx += Math.hypot(xnm - prevX, ynm - prevY);
+        glidePath.lineTo(xnm, ynm);
+
+        long glideDurMs = Math.max(560L, Math.min(1150L, (long) (totalPx * 0.65)));
         GestureDescription.StrokeDescription stage2 = stage1.continueStroke(glidePath, 0L, glideDurMs, true);
         if (!dispatchGestureSync(new GestureDescription.Builder().addStroke(stage2).build(), glideDurMs + 3000L)) {
             checkContinue(true);
+            sleepSafe(220L, true);
+            singleStrokeFallbackDrag(waypointsPx, w, h);
             return;
         }
 
-        // Stage 3: Settle & finger lift (90ms)
+        // Stage 3: Non-zero micro-settle & lift (110ms) starting identically at (xnm, ynm) -> (xn, yn)
         Path settlePath = new Path();
-        settlePath.moveTo(xn, yn);
+        settlePath.moveTo(xnm, ynm);
         settlePath.lineTo(xn, yn);
-        GestureDescription.StrokeDescription stage3 = stage2.continueStroke(settlePath, 0L, 90L, false);
+        GestureDescription.StrokeDescription stage3 = stage2.continueStroke(settlePath, 0L, 110L, false);
         dispatchGestureSync(new GestureDescription.Builder().addStroke(stage3).build(), 3000L);
+    }
+
+    private void singleStrokeFallbackDrag(List<double[]> waypointsPx, int w, int h) {
+        if (waypointsPx == null || waypointsPx.size() < 2) return;
+        float x0 = clampCoord(waypointsPx.get(0)[0], w);
+        float y0 = clampCoord(waypointsPx.get(0)[1], h);
+        Path p = new Path();
+        p.moveTo(x0, y0);
+        // 10 micro-dwell oscillations within +/-2px at start to hold-grab inside a single StrokeDescription
+        for (int k = 0; k < 10; k++) {
+            float ox = (k % 2 == 0) ? 2.0f : -2.0f;
+            float oy = (k % 2 == 0) ? 2.0f : -2.0f;
+            p.lineTo(clampCoord(x0 + ox, w), clampCoord(y0 + oy, h));
+        }
+        for (int i = 1; i < waypointsPx.size(); i++) {
+            p.lineTo(clampCoord(waypointsPx.get(i)[0], w), clampCoord(waypointsPx.get(i)[1], h));
+        }
+        GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(p, 0L, 950L, false);
+        dispatchGestureSync(new GestureDescription.Builder().addStroke(stroke).build(), 4000L);
     }
 }

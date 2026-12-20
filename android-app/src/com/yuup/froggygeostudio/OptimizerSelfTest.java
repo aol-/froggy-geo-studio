@@ -269,12 +269,118 @@ public final class OptimizerSelfTest {
         System.out.println("[PASS] testSyntheticArgbVision (house + 4 blobs + 3 drawer cards + Play badge)");
     }
 
+    private static void drawLine(int[] buf, int w, int h, double x1, double y1, double x2, double y2, int thickness, int argb) {
+        int steps = Math.max(1, (int) Math.ceil(Math.hypot(x2 - x1, y2 - y1)));
+        int half = Math.max(0, thickness / 2);
+        for (int s = 0; s <= steps; s++) {
+            double t = (double) s / steps;
+            int px = (int) Math.round(x1 + (x2 - x1) * t);
+            int py = (int) Math.round(y1 + (y2 - y1) * t);
+            for (int dy = -half; dy <= half; dy++) {
+                for (int dx = -half; dx <= half; dx++) {
+                    int nx = px + dx, ny = py + dy;
+                    if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                        buf[ny * w + nx] = argb;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void testYellowGridDoesNotMergeIslandItems() {
+        int w = 672, h = 1496;
+        FroggyCore.IslandProfile profile = FroggyCore.buildDeviceProfile(w, h);
+        int[] frame = new int[w * h];
+        // Ocean backdrop
+        Arrays.fill(frame, 0xFF3E7FA5);
+        // Fill island turf superellipse
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                double[] uv = profile.screenToIsland(x, y);
+                if (profile.superellipseNorm(uv[0], uv[1]) <= profile.islandRadius) {
+                    frame[y * w + x] = 0xFF5FA658;
+                }
+            }
+        }
+        // Draw bright 2px yellow isometric placement grid lines across the entire island!
+        for (double u = -0.8; u <= 0.85; u += 0.16) {
+            double[] a = profile.islandToScreen(u, -0.85);
+            double[] b = profile.islandToScreen(u, 0.85);
+            drawLine(frame, w, h, a[0], a[1], b[0], b[1], 2, 0xFFF4D03F);
+            double[] c = profile.islandToScreen(-0.85, u);
+            double[] d = profile.islandToScreen(0.85, u);
+            drawLine(frame, w, h, c[0], c[1], d[0], d[1], 2, 0xFFF4D03F);
+        }
+        // Draw Mushroom House
+        double[] houseScreen = profile.islandToScreen(-0.18, -0.18);
+        drawDisc(frame, w, h, houseScreen[0], houseScreen[1], 24.0, 0xFFE53935);
+
+        // Draw 6 distinct ornamentals (including pastel, gold, and dark telescope) directly ON the grid lines
+        double[][] uvs = new double[][] {
+                { 0.24, 0.24 },  // telescope (dark steel)
+                { -0.48, 0.32 }, // gold flower
+                { 0.16, -0.48 }, // pastel pink flower
+                { -0.16, 0.56 }, // cyan lily
+                { 0.42, 0.08 },  // violet bush
+                { -0.48, -0.48 } // ivory statue
+        };
+        int[] cols = new int[] { 0xFF37474F, 0xFFFFD54F, 0xFFF48FB1, 0xFF29B6F6, 0xFF8E24AA, 0xFFFFF8E1 };
+        for (int i = 0; i < uvs.length; i++) {
+            double[] xy = profile.islandToScreen(uvs[i][0], uvs[i][1]);
+            drawDisc(frame, w, h, xy[0], xy[1], 13.0, cols[i]);
+        }
+
+        // Draw open bottom inventory drawer with 4 compact realistic sprites (~34x34px -> only 3% of column height!)
+        int drawerTop = (int) profile.bottomDrawerY;
+        drawRect(frame, w, h, 0, drawerTop, w, h, 0xFFECE6D8);
+        int drawerY = (int) (drawerTop + (h - drawerTop) * 0.42);
+        int[] spriteXs = new int[] { 105, 240, 395, 540 };
+        int[] spriteCols = new int[] { 0xFF546E7A, 0xFFE91E63, 0xFF00ACC1, 0xFF8BC34A };
+        for (int i = 0; i < spriteXs.length; i++) {
+            drawDisc(frame, w, h, spriteXs[i], drawerY, 16.0, spriteCols[i]);
+        }
+
+        FroggyCore.VisionScanResult scan = FroggyCore.scanArgbFrame(frame, w, h, 2, profile, true, true);
+        assertTrue(scan.islandItems.size() == 6,
+                "Expected all 6 island items separated under yellow grid, got " + scan.islandItems.size());
+        assertTrue(scan.drawerSlots.size() == 4,
+                "Expected all 4 compact drawer sprites detected, got " + scan.drawerSlots.size());
+        passed++;
+        System.out.println("[PASS] testYellowGridDoesNotMergeIslandItems (6 grid-overlaid items + 4 compact drawer icons)");
+    }
+
+    private static void testDrawerOpenAndRegionDiff() {
+        int w = 672, h = 1496;
+        int ds = 2;
+        int dsW = w / ds, dsH = h / ds;
+        FroggyCore.IslandProfile profile = FroggyCore.buildDeviceProfile(w, h);
+
+        int[] closedFrame = new int[w * h];
+        Arrays.fill(closedFrame, 0xFF3E7FA5); // ocean/water everywhere outside island
+        int[] closedDs = FroggyCore.downsampleArgb(closedFrame, w, h, ds);
+        assertTrue(!FroggyCore.isInventoryDrawerOpenDownsampled(closedDs, dsW, dsH, ds, profile),
+                "Expected drawer detected as CLOSED on open water frame");
+
+        int[] openFrame = Arrays.copyOf(closedFrame, closedFrame.length);
+        drawRect(openFrame, w, h, 0, (int) profile.bottomDrawerY, w, h, 0xFFF2ECE0);
+        int[] openDs = FroggyCore.downsampleArgb(openFrame, w, h, ds);
+        assertTrue(FroggyCore.isInventoryDrawerOpenDownsampled(openDs, dsW, dsH, ds, profile),
+                "Expected drawer detected as OPEN when tray panel is present");
+
+        double diff = FroggyCore.meanRegionDiffDownsampled(closedDs, openDs, dsW, dsH, 0.12, 0.74, 0.88, 0.92);
+        assertTrue(diff > 80.0, "Expected large bottom region diff after drawer opens, got " + diff);
+        passed++;
+        System.out.println("[PASS] testDrawerOpenAndRegionDiff (closed=false, open=true, diff=" + String.format("%.1f", diff) + ")");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
         testNurseryCycleBreaking();
         testStashHazardDetour();
         testSyntheticArgbVision();
+        testYellowGridDoesNotMergeIslandItems();
+        testDrawerOpenAndRegionDiff();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

@@ -11,12 +11,14 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -29,9 +31,11 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.0.0 on Pixel 11 Pro.
- * Provides guided 3-button Android 15/16/17 Restricted Settings onboarding,
- * all 7 geometric pattern selectors, live status log, and instant emergency stop.
+ * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.1.0 on Pixel 11 Pro.
+ * - Guided 3-button Android 15/16/17 Restricted Settings unlock.
+ * - 1-Tap Unrestricted Battery popup to stop Android's 60-second background auto-disable.
+ * - Floating Live HUD + automatic Screen Stay-Awake during runs.
+ * - Multi-page inventory drawer support + all 7 geometric patterns.
  *
  * License: GPL-3.0-or-later
  */
@@ -48,7 +52,6 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
             "Nested Heart (frames Mushroom House)",
             "4-Quadrant Themed Zones (Orchard / Moon / Shrine / Walk)"
     };
-
     private static final String[] PATTERN_VALUES = FroggyCore.PATTERNS;
 
     private static final String[] MODE_LABELS = new String[] {
@@ -57,6 +60,14 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
             "Drawer Only — Place Owned Items From Inventory"
     };
     private static final String[] MODE_VALUES = new String[] { "auto", "island", "drawer" };
+
+    private static final String[] DRAWER_LIMIT_LABELS = new String[] {
+            "Up to 12 Owned Items (Multi-Page Auto-Scroll)",
+            "Visible Drawer Row Only (Page 1)",
+            "Up to 20 Owned Items (Multi-Page Auto-Scroll)"
+    };
+    private static final int[] DRAWER_LIMIT_ITEMS = new int[] { 12, 5, 20 };
+    private static final int[] DRAWER_LIMIT_PAGES = new int[] { 3, 1, 5 };
 
     private static final String[] PLANE_LABELS = new String[] {
             "True Isometric Island (2:1 perspective)",
@@ -81,11 +92,17 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
     private TextView statusBadge;
     private TextView statusDetail;
     private LinearLayout statusCard;
+    private LinearLayout batteryCard;
+    private TextView batteryTitle;
+    private TextView batteryDesc;
+    private Button batteryButton;
     private LinearLayout setupCard;
     private Spinner patternSpinner;
     private Spinner modeSpinner;
+    private Spinner drawerLimitSpinner;
     private Spinner symmetrySpinner;
     private Spinner planeSpinner;
+    private CheckBox floatingHudCheck;
     private CheckBox skipLaunchCheck;
     private Button startButton;
     private Button stopButton;
@@ -102,6 +119,7 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
     protected void onResume() {
         super.onResume();
         FroggyAccessibilityService.addStatusListener(this);
+        syncDefaultConfig();
         refreshUiState();
     }
 
@@ -122,6 +140,11 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
                 requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, REQ_NOTIF_PERM);
             }
         }
+    }
+
+    private boolean isBatteryUnrestricted() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
     }
 
     private boolean isAccessibilityServiceEnabledInSettings() {
@@ -150,9 +173,7 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         GradientDrawable d = new GradientDrawable();
         d.setColor(fillColor);
         d.setCornerRadius(dp(radiusDp));
-        if (strokeColor != 0) {
-            d.setStroke(dp(1), strokeColor);
-        }
+        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
         return d;
     }
 
@@ -213,6 +234,16 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         sp.setAdapter(adapter);
         sp.setBackground(roundedBox(Color.parseColor("#0B1C18"), COL_BORDER, 10));
         sp.setMinimumHeight(dp(48));
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                syncDefaultConfig();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
         return sp;
     }
 
@@ -240,14 +271,14 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Froggy Geo Studio v2.0.0");
+        title.setText("Froggy Geo Studio v2.1.0");
         title.setTextColor(COL_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("1-Tap Native Pixel Autopilot — Zero Terminal, Zero ADB, Zero QR Codes");
+        subtitle.setText("1-Tap Pixel Autopilot • Floating HUD • Screen Stay-Awake");
         subtitle.setTextColor(COL_EMERALD);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         root.addView(subtitle);
@@ -269,10 +300,29 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         statusCard.addView(statusDetail);
         root.addView(statusCard);
 
+        // 1-Tap Battery Keep-Alive Card (Fixes 1-Minute Android 15/16/17 Auto-Disable!)
+        batteryCard = makeCard(COL_CARD_WARN, COL_AMBER);
+        batteryTitle = new TextView(this);
+        batteryTitle.setTextColor(COL_AMBER);
+        batteryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        batteryTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        batteryCard.addView(batteryTitle);
+
+        batteryDesc = new TextView(this);
+        batteryDesc.setTextColor(COL_TEXT);
+        batteryDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        batteryDesc.setPadding(0, dp(4), 0, dp(4));
+        batteryCard.addView(batteryDesc);
+
+        batteryButton = styledButton("⚡ Prevent 1-Min Auto-Disable (1-Tap Allow)", Color.parseColor("#D97706"), Color.WHITE, 48);
+        batteryButton.setOnClickListener(v -> requestIgnoreBatteryOptimizations());
+        batteryCard.addView(batteryButton);
+        root.addView(batteryCard);
+
         // Guided One-Time Setup Card (Android 15/16/17 Sideloaded Accessibility Unlock)
         setupCard = makeCard(COL_CARD, COL_AMBER);
         TextView setupTitle = new TextView(this);
-        setupTitle.setText("ONE-TIME PERMISSION SETUP (3 QUICK TAPS)");
+        setupTitle.setText("ONE-TIME ACCESSIBILITY SETUP (3 QUICK TAPS)");
         setupTitle.setTextColor(COL_AMBER);
         setupTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         setupTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -281,7 +331,7 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         TextView setupExplain = new TextView(this);
         setupExplain.setText(
                 "Android protects sideloaded apps with a one-time 'Restricted setting' lock. "
-                        + "Follow these 3 buttons in order — once enabled, you never do this again:");
+                        + "Follow these 3 buttons in order (leave the 'Shortcut' toggle OFF so Android's floating dot doesn't toggle it off):");
         setupExplain.setTextColor(COL_MUTED);
         setupExplain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         setupExplain.setPadding(0, dp(6), 0, dp(4));
@@ -289,13 +339,10 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         Button btnStep1 = styledButton("1. Open Accessibility Settings (Trigger Prompt)", Color.parseColor("#1D4ED8"), Color.WHITE, 48);
         btnStep1.setOnClickListener(v -> {
-            Toast.makeText(this, "Tap 'Froggy Geo Studio Autopilot'. If blocked, tap OK & come back.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Tap 'Froggy Geo Studio Autopilot'. If blocked, tap OK & return.", Toast.LENGTH_LONG).show();
             openAccessibilitySettings();
         });
         setupCard.addView(btnStep1);
-
-        TextView hint1 = makeStepHint("Tap 'Froggy Geo Studio Autopilot'. If Android says 'Restricted setting', tap OK and return here.");
-        setupCard.addView(hint1);
 
         Button btnStep2 = styledButton("2. Open App Info -> Allow Restricted Settings", Color.parseColor("#B45309"), Color.WHITE, 48);
         btnStep2.setOnClickListener(v -> {
@@ -304,18 +351,12 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         });
         setupCard.addView(btnStep2);
 
-        TextView hint2 = makeStepHint("Tap ⋮ in the top-right corner -> 'Allow restricted settings' -> unlock with fingerprint/PIN -> return here.");
-        setupCard.addView(hint2);
-
         Button btnStep3 = styledButton("3. Open Accessibility -> Toggle Autopilot ON", Color.parseColor("#047857"), Color.WHITE, 48);
         btnStep3.setOnClickListener(v -> {
-            Toast.makeText(this, "Tap 'Froggy Geo Studio Autopilot' -> toggle ON -> Allow", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Toggle 'Use Froggy Geo Studio Autopilot' ON (leave Shortcut OFF)", Toast.LENGTH_LONG).show();
             openAccessibilitySettings();
         });
         setupCard.addView(btnStep3);
-
-        TextView hint3 = makeStepHint("Tap 'Froggy Geo Studio Autopilot' -> turn the switch ON -> tap Allow. Return here and the banner will turn GREEN!");
-        setupCard.addView(hint3);
         root.addView(setupCard);
 
         // Pattern & Autopilot Options Card
@@ -335,6 +376,10 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         modeSpinner = styledSpinner(MODE_LABELS);
         optsCard.addView(modeSpinner);
 
+        optsCard.addView(sectionLabel("Owned Inventory Drawer Depth"));
+        drawerLimitSpinner = styledSpinner(DRAWER_LIMIT_LABELS);
+        optsCard.addView(drawerLimitSpinner);
+
         optsCard.addView(sectionLabel("Symmetry Order (Rings / Star Tips / Spiral Arms)"));
         symmetrySpinner = styledSpinner(SYMMETRY_VALUES);
         symmetrySpinner.setSelection(2); // default 6
@@ -344,12 +389,25 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         planeSpinner = styledSpinner(PLANE_LABELS);
         optsCard.addView(planeSpinner);
 
+        floatingHudCheck = new CheckBox(this);
+        floatingHudCheck.setText("Show live floating HUD bar over Froggy's World (keeps screen on)");
+        floatingHudCheck.setTextColor(COL_TEXT);
+        floatingHudCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        floatingHudCheck.setChecked(FroggyAccessibilityService.isShowFloatingHudEnabled());
+        floatingHudCheck.setPadding(dp(4), dp(12), dp(4), dp(2));
+        floatingHudCheck.setOnCheckedChangeListener((btn, checked) ->
+                FroggyAccessibilityService.setShowFloatingHudEnabled(checked));
+        optsCard.addView(floatingHudCheck);
+
         skipLaunchCheck = new CheckBox(this);
-        skipLaunchCheck.setText("Froggy's World is already open (give me 4s to switch to it)");
+        skipLaunchCheck.setText("Froggy's World is already open (4s countdown to switch back)");
         skipLaunchCheck.setTextColor(COL_TEXT);
         skipLaunchCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        skipLaunchCheck.setPadding(dp(4), dp(12), dp(4), dp(4));
-        skipLaunchCheck.setOnCheckedChangeListener((btn, checked) -> updatePrimaryButtonLabel());
+        skipLaunchCheck.setPadding(dp(4), dp(6), dp(4), dp(4));
+        skipLaunchCheck.setOnCheckedChangeListener((btn, checked) -> {
+            updatePrimaryButtonLabel();
+            syncDefaultConfig();
+        });
         optsCard.addView(skipLaunchCheck);
 
         root.addView(optsCard);
@@ -385,8 +443,8 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         // Safety Footer
         TextView footer = new TextView(this);
         footer.setText(
-                "Safety Guarantee: 0 seeds reverted (in-place nursery cycle breaking), automatic Stash detours, "
-                        + "100% offline on-device. Swipe Home anytime or tap STOP in notifications to halt immediately.");
+                "Screen automatically stays awake while organizing and sleeps normally afterward. "
+                        + "0 seeds reverted • Stash detours • 100% offline • Swipe Home anytime to stop.");
         footer.setTextColor(COL_MUTED);
         footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         footer.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -396,13 +454,22 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         setContentView(scroll);
     }
 
-    private TextView makeStepHint(String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(COL_MUTED);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tv.setPadding(dp(4), dp(4), dp(4), dp(6));
-        return tv;
+    private FroggyAccessibilityService.RunConfig buildCurrentConfig() {
+        String pattern = PATTERN_VALUES[patternSpinner.getSelectedItemPosition()];
+        String mode = MODE_VALUES[modeSpinner.getSelectedItemPosition()];
+        int limIdx = drawerLimitSpinner.getSelectedItemPosition();
+        int maxDrawer = DRAWER_LIMIT_ITEMS[limIdx];
+        int pages = DRAWER_LIMIT_PAGES[limIdx];
+        int symmetry = SYMMETRY_VALUES[symmetrySpinner.getSelectedItemPosition()];
+        String plane = PLANE_VALUES[planeSpinner.getSelectedItemPosition()];
+        boolean skipLaunch = skipLaunchCheck.isChecked();
+        return new FroggyAccessibilityService.RunConfig(pattern, mode, symmetry, plane, pages, maxDrawer, skipLaunch);
+    }
+
+    private void syncDefaultConfig() {
+        if (patternSpinner != null && modeSpinner != null && drawerLimitSpinner != null) {
+            FroggyAccessibilityService.setDefaultRunConfig(buildCurrentConfig());
+        }
     }
 
     private void updatePrimaryButtonLabel() {
@@ -418,6 +485,7 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         boolean settingsEnabled = isAccessibilityServiceEnabledInSettings();
         boolean ready = serviceConnected;
         boolean isRun = FroggyAccessibilityService.isRunning();
+        boolean unrestricted = isBatteryUnrestricted();
 
         if (ready) {
             statusCard.setBackground(roundedBox(COL_CARD_OK, COL_EMERALD, 14));
@@ -425,8 +493,8 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
             statusBadge.setText(isRun ? "⚡ AUTOPILOT ACTIVE — " + FroggyAccessibilityService.getCurrentHeadline()
                     : "✅ READY — Autopilot Service Active");
             statusDetail.setText(isRun
-                    ? "Organizing your ornamentals live. Swipe Home anytime to emergency-stop."
-                    : "Choose any pattern below and tap the big green button!");
+                    ? "Screen stays awake automatically. Tap Stop on the floating bar or swipe Home anytime."
+                    : "Choose any pattern below and tap the green button (or tap ▶ Run on the floating bar inside Froggy's World).");
             setupCard.setVisibility(View.GONE);
         } else {
             statusCard.setBackground(roundedBox(COL_CARD_WARN, COL_AMBER, 14));
@@ -436,8 +504,22 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
                     : "🔒 SETUP REQUIRED — Enable Autopilot Permission Once");
             statusDetail.setText(settingsEnabled
                     ? "Toggle 'Froggy Geo Studio Autopilot' OFF and back ON in Accessibility Settings."
-                    : "Tap the 3 numbered buttons below once (takes 20 seconds). No Terminal, ports, or QR codes needed!");
+                    : "Tap the 3 numbered buttons below once. Leave 'Shortcut' OFF in Accessibility Settings.");
             setupCard.setVisibility(View.VISIBLE);
+        }
+
+        if (unrestricted) {
+            batteryCard.setBackground(roundedBox(COL_CARD_OK, COL_EMERALD, 14));
+            batteryTitle.setTextColor(COL_EMERALD);
+            batteryTitle.setText("✅ UNRESTRICTED BATTERY & SCREEN STAY-AWAKE READY");
+            batteryDesc.setText("Android will no longer freeze or disable Autopilot after 1 minute. Screen automatically stays on while organizing.");
+            batteryButton.setVisibility(View.GONE);
+        } else {
+            batteryCard.setBackground(roundedBox(COL_CARD_WARN, COL_AMBER, 14));
+            batteryTitle.setTextColor(COL_AMBER);
+            batteryTitle.setText("⚡ STOP 1-MINUTE AUTO-SHUTOFF (1 TAP)");
+            batteryDesc.setText("Pixel's background battery freezer turns off sideloaded Accessibility services after 60s. Tap below and choose 'Allow' once:");
+            batteryButton.setVisibility(View.VISIBLE);
         }
 
         startButton.setEnabled(ready && !isRun);
@@ -448,10 +530,10 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         List<String> logs = FroggyAccessibilityService.getLogsSnapshot();
         if (logs.isEmpty()) {
-            logView.setText("Ready. Tap the green button to launch Froggy's World and arrange your items.");
+            logView.setText("Ready. Tap the green button to open Froggy's World and organize all owned items.");
         } else {
             StringBuilder sb = new StringBuilder();
-            int start = Math.max(0, logs.size() - 14);
+            int start = Math.max(0, logs.size() - 16);
             for (int i = start; i < logs.size(); i++) {
                 if (i > start) sb.append('\n');
                 sb.append(logs.get(i));
@@ -462,20 +544,28 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
     private void onStartClicked() {
         if (!FroggyAccessibilityService.isConnected()) {
-            Toast.makeText(this, "Complete the 3 setup taps above first!", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Complete the Accessibility setup above first!", Toast.LENGTH_SHORT).show();
             return;
         }
-        String pattern = PATTERN_VALUES[patternSpinner.getSelectedItemPosition()];
-        String mode = MODE_VALUES[modeSpinner.getSelectedItemPosition()];
-        int symmetry = SYMMETRY_VALUES[symmetrySpinner.getSelectedItemPosition()];
-        String plane = PLANE_VALUES[planeSpinner.getSelectedItemPosition()];
-        boolean skipLaunch = skipLaunchCheck.isChecked();
-
-        FroggyAccessibilityService.RunConfig cfg = new FroggyAccessibilityService.RunConfig(
-                pattern, mode, symmetry, plane, 3, skipLaunch
-        );
+        FroggyAccessibilityService.RunConfig cfg = buildCurrentConfig();
+        // Start keep-alive service from foreground Activity context (100% exempt on Android 14/15/16)
+        FroggyKeepAliveService.startSafely(this, "Organizing " + cfg.pattern + " layout...");
         FroggyAccessibilityService.startAutopilot(cfg);
         refreshUiState();
+    }
+
+    private void requestIgnoreBatteryOptimizations() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Throwable t2) {
+                openAppInfoSettings();
+            }
+        }
     }
 
     private void openAccessibilitySettings() {
