@@ -2,6 +2,8 @@ package com.yuup.froggygeostudio;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -31,7 +33,7 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.3.1 on Pixel 11 Pro.
+ * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.4.0 on Pixel 11 Pro.
  * - Guided 3-button Android 15/16/17 Restricted Settings unlock.
  * - 1-Tap Unrestricted Battery popup to stop Android's 60-second background auto-disable.
  * - Floating Live HUD + automatic Screen Stay-Awake during runs.
@@ -272,7 +274,7 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Froggy Geo Studio v2.3.1");
+        title.setText("Froggy Geo Studio v2.4.0");
         title.setTextColor(COL_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -439,6 +441,17 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
         logView.setPadding(0, dp(6), 0, 0);
         logView.setText("Waiting to start...");
         logCard.addView(logView);
+
+        Button copyLogBtn = styledButton("📋 Copy Autopilot Log", Color.parseColor("#18362E"), COL_TEXT, 40);
+        copyLogBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        copyLogBtn.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && logView != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Froggy Autopilot Log", logView.getText()));
+                Toast.makeText(this, "Copied autopilot log to clipboard.", Toast.LENGTH_SHORT).show();
+            }
+        });
+        logCard.addView(copyLogBtn);
         root.addView(logCard);
 
         // Safety Footer

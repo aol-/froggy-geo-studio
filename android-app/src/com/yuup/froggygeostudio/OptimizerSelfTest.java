@@ -566,6 +566,30 @@ public final class OptimizerSelfTest {
         assertTrue(FroggyCore.detectDrawerSlotsDownsampled(openDs, dsW, dsH, ds, base, 5).isEmpty(),
                 "Bottom navigation zone icon at y=0.94*H must never be detected as a draggable drawer slot!");
 
+        // Now paint floating rounded Dark-Mode inventory drawer (inset from edges, luma ~41 << 115) -> must return TRUE!
+        int[] darkDrawerFrame = Arrays.copyOf(closedLoadedFrame, closedLoadedFrame.length);
+        drawRect(darkDrawerFrame, w, h, (int) (w * 0.12), (int) base.bottomDrawerY, (int) (w * 0.88), h - 40, 0xFF252A34);
+        int[] darkDs = FroggyCore.downsampleArgb(darkDrawerFrame, w, h, ds);
+        assertTrue(FroggyCore.isInventoryDrawerOpenDownsampled(darkDs, dsW, dsH, ds, base),
+                "Expected floating rounded Dark-Mode drawer to be detected as OPEN");
+
+        // Test gridless full-screen green island silhouette auto-calibration (zero yellow grid lines!)
+        int[] silFrame = new int[w * h];
+        Arrays.fill(silFrame, 0xFF3E7FA5);
+        FroggyCore.IslandProfile wideSil = base.withBounds(w * 0.5, 640.0, 224.0, 305.0);
+        for (int y = 0; y < (int) base.bottomDrawerY; y++) {
+            for (int x = 0; x < w; x++) {
+                double[] uv = wideSil.screenToIsland(x, y);
+                if (wideSil.superellipseNorm(uv[0], uv[1]) <= wideSil.islandRadius) {
+                    silFrame[y * w + x] = 0xFF5FA658;
+                }
+            }
+        }
+        int[] silDs = FroggyCore.downsampleArgb(silFrame, w, h, ds);
+        FroggyCore.IslandProfile calSil = FroggyCore.autoCalibrateIslandBoundsDownsampled(silDs, dsW, dsH, ds, base);
+        assertTrue(calSil.sy > base.sy * 2.0,
+                "Expected gridless island landmass silhouette calibration (>2x base sy), got " + calSil.sy);
+
         // Test tall 2.5D sprite base-foot grab + visibly-empty turf target snapping
         int[] tallFrame = new int[w * h];
         Arrays.fill(tallFrame, 0xFF3E7FA5);
@@ -577,8 +601,8 @@ public final class OptimizerSelfTest {
                 }
             }
         }
-        // Tall 24x84px purple tree/statue standing on base around (360, 720) -> canopy rises to y=636!
-        int treeX = 360, treeTopY = 636, treeBotY = 720;
+        // Tall 24x84px purple tree/statue clear of House & Stash standing on base around (435, 749) -> canopy rises to y=665!
+        int treeX = 435, treeTopY = 665, treeBotY = 749;
         drawRect(tallFrame, w, h, treeX - 12, treeTopY, treeX + 12, treeBotY, 0xFF8E24AA);
         int[] tallDs = FroggyCore.downsampleArgb(tallFrame, w, h, ds);
         List<FroggyCore.DetectedIslandItem> tallBlobs =
