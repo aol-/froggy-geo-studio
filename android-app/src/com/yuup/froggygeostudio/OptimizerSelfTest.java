@@ -287,6 +287,29 @@ public final class OptimizerSelfTest {
         }
     }
 
+    private static void drawIslandClippedLine(
+            int[] buf, int w, int h, FroggyCore.IslandProfile prof,
+            double x1, double y1, double x2, double y2, int thickness, int argb) {
+        int steps = Math.max(1, (int) Math.ceil(Math.hypot(x2 - x1, y2 - y1)));
+        int half = Math.max(0, thickness / 2);
+        for (int s = 0; s <= steps; s++) {
+            double t = (double) s / steps;
+            int px = (int) Math.round(x1 + (x2 - x1) * t);
+            int py = (int) Math.round(y1 + (y2 - y1) * t);
+            for (int dy = -half; dy <= half; dy++) {
+                for (int dx = -half; dx <= half; dx++) {
+                    int nx = px + dx, ny = py + dy;
+                    if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                        double[] uv = prof.screenToIsland(nx, ny);
+                        if (prof.superellipseNorm(uv[0], uv[1]) <= prof.islandRadius) {
+                            buf[ny * w + nx] = argb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static void testYellowGridDoesNotMergeIslandItems() {
         int w = 672, h = 1496;
         FroggyCore.IslandProfile profile = FroggyCore.buildDeviceProfile(w, h);
@@ -302,14 +325,14 @@ public final class OptimizerSelfTest {
                 }
             }
         }
-        // Draw bright 2px yellow isometric placement grid lines across the entire island!
+        // Draw bright 2px yellow isometric placement grid lines clipped to the island superellipse!
         for (double u = -0.8; u <= 0.85; u += 0.16) {
             double[] a = profile.islandToScreen(u, -0.85);
             double[] b = profile.islandToScreen(u, 0.85);
-            drawLine(frame, w, h, a[0], a[1], b[0], b[1], 2, 0xFFF4D03F);
+            drawIslandClippedLine(frame, w, h, profile, a[0], a[1], b[0], b[1], 2, 0xFFF4D03F);
             double[] c = profile.islandToScreen(-0.85, u);
             double[] d = profile.islandToScreen(0.85, u);
-            drawLine(frame, w, h, c[0], c[1], d[0], d[1], 2, 0xFFF4D03F);
+            drawIslandClippedLine(frame, w, h, profile, c[0], c[1], d[0], d[1], 2, 0xFFF4D03F);
         }
         // Draw Mushroom House
         double[] houseScreen = profile.islandToScreen(-0.18, -0.18);
@@ -373,6 +396,123 @@ public final class OptimizerSelfTest {
         System.out.println("[PASS] testDrawerOpenAndRegionDiff (closed=false, open=true, diff=" + String.format("%.1f", diff) + ")");
     }
 
+    private static void testHighDensity140ItemsAllPatternsAndVision() {
+        FroggyCore.IslandProfile profile = FroggyCore.buildDeviceProfile(1344, 2992);
+        List<FroggyCore.PlacedItem> items = new ArrayList<>();
+        String[] cats = new String[] { "day_flora", "nocturnal_flora", "statue", "structure", "tree", "recreation" };
+        String[] cols = new String[] { "ivory", "gold", "violet", "cyan", "emerald", "crimson", "amber" };
+        // Place 110 scattered non-overlapping items + 30 drawer items = 140 total items!
+        List<double[]> placedPts = new ArrayList<>();
+        double rStart = 0.032;
+        for (int gi = -10; gi <= 10 && placedPts.size() < 110; gi++) {
+            for (int gj = -10; gj <= 10 && placedPts.size() < 110; gj++) {
+                double u = gi * 0.082;
+                double v = gj * 0.082;
+                if (profile.isValidSpot(u, v, rStart, 0.01)) {
+                    placedPts.add(new double[] { u, v });
+                }
+            }
+        }
+        assertTrue(placedPts.size() >= 110, "Could not seed 110 starting spots");
+
+        for (int i = 0; i < 140; i++) {
+            double r = (i % 6 == 0) ? 0.075 : 0.060;
+            FroggyCore.ItemSpec spec = new FroggyCore.ItemSpec(
+                    "dense_" + i, "Dense Item " + i, cats[i % cats.length],
+                    (i % 2 == 0) ? "day" : "night", r, (i % 3), cols[i % cols.length], true
+            );
+            boolean placed = i < 110;
+            double su = placed ? placedPts.get(i)[0] : 0.0;
+            double sv = placed ? placedPts.get(i)[1] : 0.0;
+            items.add(new FroggyCore.PlacedItem("dense_uid_" + i, spec, placed, su, sv));
+        }
+
+        for (String pattern : FroggyCore.PATTERNS) {
+            long t0 = System.nanoTime();
+            FroggyCore.OptimizationPlan plan = FroggyCore.optimizeLayout(items, pattern, profile, 6, "island");
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertTrue(plan.seedsReverted == 0, pattern + " reverted seeds at N=140!");
+            assertTrue(plan.finalTargetsIsland.size() == 140, pattern + " target count != 140");
+            for (int i = 0; i < 140; i++) {
+                double u = plan.finalTargetsIsland.get(i)[0];
+                double v = plan.finalTargetsIsland.get(i)[1];
+                double ri = plan.finalRadii.get(i);
+                assertTrue(profile.isInsideIsland(u, v, ri, 0.002), pattern + " N=140 escaped island");
+                assertTrue(profile.houseClearance(u, v, ri) >= -0.001, pattern + " N=140 clipped House");
+                assertTrue(profile.stashClearance(u, v, ri) >= -0.001, pattern + " N=140 clipped Stash");
+                for (int j = i + 1; j < 140; j++) {
+                    double d = Math.hypot(u - plan.finalTargetsIsland.get(j)[0], v - plan.finalTargetsIsland.get(j)[1]);
+                    double minD = ri + plan.finalRadii.get(j) - 0.0015;
+                    assertTrue(d >= minD, pattern + " N=140 pairwise overlap d=" + d + " < " + minD);
+                }
+            }
+            assertTrue(elapsedMs < 2500L, pattern + " N=140 too slow: " + elapsedMs + "ms");
+        }
+
+        // Test continuation wave slots on top of 140 placed items
+        FroggyCore.OptimizationPlan basePlan = FroggyCore.optimizeLayout(items, "concentric", profile, 6, "island");
+        List<double[]> wave = FroggyCore.planContinuationWaveSlots(
+                basePlan.finalTargetsIsland, basePlan.finalRadii, 10, "concentric", profile, 6, "island");
+        assertTrue(wave.size() == 10, "Expected 10 continuation wave slots");
+        for (double[] slot : wave) {
+            assertTrue(slot[1] <= profile.bottomDrawerY - 37.0, "Wave drop entered bottom drawer zone");
+            assertTrue(profile.houseClearance(slot[2], slot[3], slot[4]) >= -0.002, "Wave clipped House");
+            assertTrue(profile.stashClearance(slot[2], slot[3], slot[4]) >= -0.002, "Wave clipped Stash");
+        }
+
+        // Test full-screen portrait yellow-grid auto-calibration & 112-item vision detection!
+        int w = 672, h = 1496;
+        FroggyCore.IslandProfile baseProf = FroggyCore.buildDeviceProfile(w, h);
+        // True zoomed portrait island spans x=20..652, y=210..1070 (sx=224, sy=305 -> 2.71x taller than default sy=112.5!)
+        FroggyCore.IslandProfile wideProf = baseProf.withBounds(w * 0.5, 640.0, 224.0, 305.0);
+        int[] frame = new int[w * h];
+        Arrays.fill(frame, 0xFF3E7FA5);
+        for (int y = 0; y < (int) baseProf.bottomDrawerY; y++) {
+            for (int x = 0; x < w; x++) {
+                double[] uv = wideProf.screenToIsland(x, y);
+                if (wideProf.superellipseNorm(uv[0], uv[1]) <= wideProf.islandRadius) {
+                    frame[y * w + x] = 0xFF5FA658;
+                }
+            }
+        }
+        // Paint yellow placement grid clipped to the wide portrait island
+        for (double u = -0.84; u <= 0.85; u += 0.14) {
+            double[] a = wideProf.islandToScreen(u, -0.84);
+            double[] b = wideProf.islandToScreen(u, 0.84);
+            drawIslandClippedLine(frame, w, h, wideProf, a[0], a[1], b[0], b[1], 2, 0xFFF4D03F);
+            double[] c = wideProf.islandToScreen(-0.84, u);
+            double[] d = wideProf.islandToScreen(0.84, u);
+            drawIslandClippedLine(frame, w, h, wideProf, c[0], c[1], d[0], d[1], 2, 0xFFF4D03F);
+        }
+        double[] hSc = wideProf.islandToScreen(-0.18, -0.18);
+        drawDisc(frame, w, h, hSc[0], hSc[1], 24.0, 0xFFE53935);
+
+        // Paint 112 distinct colored ornamentals across the wide full-screen island
+        int[] palette = new int[] { 0xFF37474F, 0xFFFFD54F, 0xFFF48FB1, 0xFF29B6F6, 0xFF8E24AA, 0xFFFFF8E1, 0xFFFF7043 };
+        int painted = 0;
+        for (int gi = -7; gi <= 7 && painted < 112; gi++) {
+            for (int gj = -7; gj <= 7 && painted < 112; gj++) {
+                double u = gi * 0.115;
+                double v = gj * 0.115;
+                if (!wideProf.isValidSpot(u, v, 0.045, 0.015)) continue;
+                double[] xy = wideProf.islandToScreen(u, v);
+                if (xy[1] < baseProf.topHeaderY + 12 || xy[1] > baseProf.bottomDrawerY - 22) continue;
+                drawDisc(frame, w, h, xy[0], xy[1], 9.0, palette[(gi * 7 + gj + 100) % palette.length]);
+                painted++;
+            }
+        }
+        drawRect(frame, w, h, 0, (int) baseProf.bottomDrawerY, w, h, 0xFFECE6D8);
+
+        FroggyCore.VisionScanResult denseScan = FroggyCore.scanArgbFrame(frame, w, h, 2, baseProf, true, false);
+        assertTrue(denseScan.calibratedProfile.sy > baseProf.sy * 2.0,
+                "Expected full-screen portrait sy auto-calibration (>2x base), got " + denseScan.calibratedProfile.sy);
+        assertTrue(denseScan.islandItems.size() >= Math.min(100, painted - 8),
+                "Expected >= 100 detected items on loaded island (painted=" + painted + "), got " + denseScan.islandItems.size());
+        passed++;
+        System.out.println("[PASS] testHighDensity140ItemsAllPatternsAndVision (140 items x 7 patterns + "
+                + denseScan.islandItems.size() + "/" + painted + " full-screen vision items detected!)");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -381,6 +521,7 @@ public final class OptimizerSelfTest {
         testSyntheticArgbVision();
         testYellowGridDoesNotMergeIslandItems();
         testDrawerOpenAndRegionDiff();
+        testHighDensity140ItemsAllPatternsAndVision();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

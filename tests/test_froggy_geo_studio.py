@@ -125,6 +125,30 @@ class TestPatternsAndPhysicalConstraints(unittest.TestCase):
                 self.assertEqual(plan["metrics"]["seeds_reverted"], 0)
                 self._replay_and_verify_zero_step_collisions(plan)
 
+    def test_high_density_120_items_all_patterns(self) -> None:
+        dense_spec = (
+            "Lamp Post:16, Owl Statue:10, Fox Shrine:4, Apple Tree:12, "
+            "Moonflower:28, Glowing Fern:16, Sunflower:16, Stone Path:18"
+        )
+        pairs = fgs.parse_items_spec(dense_spec, self.catalog)
+        placed = fgs.expand_spec_to_placed_items(pairs, profile=self.profile, simulate_scattered=True, seed=120)
+        self.assertEqual(len(placed), 120)
+        for pattern in fgs.PATTERN_INFO:
+            plan = fgs.optimize_layout(placed, pattern=pattern, profile=self.profile, symmetry=6, plane="island")
+            self.assertEqual(len(plan["placements"]), 120)
+            self.assertEqual(plan["metrics"]["seeds_reverted"], 0)
+            pls = plan["placements"]
+            for i, pl in enumerate(pls):
+                u, v = pl["target_island"]
+                r = pl["footprint_radius"]
+                self.assertLessEqual(self.profile.superellipse_norm(u, v), self.profile.island_radius - r + 2e-3)
+                self.assertGreaterEqual(self.profile.house_clearance(u, v, r=r), -1e-3)
+                self.assertGreaterEqual(self.profile.stash_clearance(u, v, r=r), -1e-3)
+                for j in range(i + 1, len(pls)):
+                    u2, v2 = pls[j]["target_island"]
+                    r2 = pls[j]["footprint_radius"]
+                    self.assertGreaterEqual(math.hypot(u - u2, v - v2) + 2e-3, r + r2)
+
     def _replay_and_verify_zero_step_collisions(self, plan: dict) -> None:
         """
         Replay every emitted move step-by-step on a simulated island and assert:

@@ -62,12 +62,13 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
     private static final String[] MODE_VALUES = new String[] { "auto", "island", "drawer" };
 
     private static final String[] DRAWER_LIMIT_LABELS = new String[] {
-            "Up to 12 Owned Items (Multi-Page Auto-Scroll)",
-            "Visible Drawer Row Only (Page 1)",
-            "Up to 20 Owned Items (Multi-Page Auto-Scroll)"
+            "All Owned Items — 100–250+ (Unlimited Auto-Scroll)",
+            "Up to 60 Drawer Items + All Placed Island Items",
+            "Up to 25 Drawer Items + All Placed Island Items",
+            "Visible Drawer Row Only + All Placed Island Items"
     };
-    private static final int[] DRAWER_LIMIT_ITEMS = new int[] { 12, 5, 20 };
-    private static final int[] DRAWER_LIMIT_PAGES = new int[] { 3, 1, 5 };
+    private static final int[] DRAWER_LIMIT_ITEMS = new int[] { 180, 60, 25, 6 };
+    private static final int[] DRAWER_LIMIT_PAGES = new int[] { 45, 16, 7, 1 };
 
     private static final String[] PLANE_LABELS = new String[] {
             "True Isometric Island (2:1 perspective)",
@@ -271,14 +272,14 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Froggy Geo Studio v2.1.0");
+        title.setText("Froggy Geo Studio v2.2.0");
         title.setTextColor(COL_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("1-Tap Pixel Autopilot • Floating HUD • Screen Stay-Awake");
+        subtitle.setText("1-Tap Pixel Autopilot • 100–250+ Items • Screen Stay-Awake");
         subtitle.setTextColor(COL_EMERALD);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         root.addView(subtitle);

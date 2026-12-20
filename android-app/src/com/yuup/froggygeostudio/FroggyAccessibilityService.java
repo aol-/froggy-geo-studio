@@ -105,8 +105,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
             this.mode = mode;
             this.symmetry = symmetry;
             this.plane = plane;
-            this.drawerPages = Math.max(1, Math.min(6, drawerPages));
-            this.maxDrawerItems = Math.max(0, Math.min(36, maxDrawerItems));
+            this.drawerPages = Math.max(1, Math.min(60, drawerPages));
+            this.maxDrawerItems = Math.max(0, Math.min(250, maxDrawerItems));
             this.skipLaunch = skipLaunch;
         }
 
@@ -121,7 +121,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
     private static volatile String currentHeadline = "Ready";
     private static volatile boolean showFloatingHudPref = true;
     private static volatile boolean hudDismissedByUser = false;
-    private static volatile RunConfig defaultRunConfig = new RunConfig("concentric", "auto", 6, "island", 3, 12, false);
+    private static volatile RunConfig defaultRunConfig = new RunConfig("concentric", "auto", 6, "island", 45, 180, false);
 
     private static final List<String> logBuffer = Collections.synchronizedList(new ArrayList<>());
     private static final CopyOnWriteArrayList<StatusListener> listeners = new CopyOnWriteArrayList<>();
@@ -261,7 +261,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
 
         mainHandler.post(this::ensureHudAttached);
-        emitStatus("Autopilot Ready", "Accessibility service connected (v2.1.0).");
+        emitStatus("Autopilot Ready", "Accessibility service connected (v2.2.0).");
     }
 
     @Override
@@ -577,7 +577,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
                 if (pm != null) {
                     wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FroggyGeoStudio:AutopilotWake");
-                    wakeLock.acquire(10 * 60 * 1000L); // 10 min safety cap
+                    wakeLock.acquire(30 * 60 * 1000L); // 30 min safety cap for 100-250+ item runs
                 }
             } catch (Throwable ignored) {
             }
@@ -750,17 +750,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
         CapturedFrame lastDrawerFrame;
 
         if (!drawerAlreadyOpen) {
-            // Best case: frame1 is 100% grid-free! Extract Mushroom House + island items cleanly first.
-            FroggyCore.VisionScanResult cleanScan = FroggyCore.scanDownsampledArgb(
-                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, scanIsland, false);
-            profile = cleanScan.calibratedProfile;
-            detectedIsland = cleanScan.islandItems;
-            if (cleanScan.houseCalibrated) {
-                emitStatus("Calibrated House",
-                        String.format(Locale.US, "Mushroom House calibrated at (%.2f, %.2f)", profile.house.u, profile.house.v));
-            }
-
-            // Now tap bottom-left placement grid button to open edit mode + inventory drawer
+            // Open edit mode + yellow placement grid first so we calibrate the EXACT full-screen
+            // island playfield bounds, while still scanning placed items on grid-free frame1!
             double[] gridBtn = findPlacementGridButton(w, h);
             emitStatus("Opening inventory...",
                     String.format(Locale.US, "Tapping placement grid button at (%.0f, %.0f)...", gridBtn[0], gridBtn[1]));
@@ -783,6 +774,28 @@ public class FroggyAccessibilityService extends AccessibilityService {
                 if (retryFrame != null) frame2 = retryFrame;
             }
 
+            // Auto-calibrate full-screen island bounds from frame2's yellow placement grid
+            profile = FroggyCore.autoCalibrateIslandBoundsDownsampled(
+                    frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile);
+            double[] houseUv = FroggyCore.detectMushroomHouseDownsampled(
+                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile);
+            if (houseUv == null) {
+                houseUv = FroggyCore.detectMushroomHouseDownsampled(
+                        frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile);
+            }
+            if (houseUv != null) {
+                profile.house = new FroggyCore.CircleObstacle(houseUv[0], houseUv[1], profile.house.r, profile.house.buffer);
+                emitStatus("Calibrated House",
+                        String.format(Locale.US, "Calibrated full playfield (sx=%.0f, sy=%.0f) & House (%.2f, %.2f)",
+                                profile.sx, profile.sy, profile.house.u, profile.house.v));
+            }
+
+            // Detect ALL placed island ornamentals (up to 250) on grid-free frame1!
+            detectedIsland = scanIsland
+                    ? FroggyCore.detectPlacedIslandBlobsDownsampled(
+                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, 250)
+                    : Collections.emptyList();
+
             lastDrawerFrame = frame2;
             detectedDrawer = scanDrawer
                     ? FroggyCore.detectDrawerSlotsDownsampled(
@@ -790,7 +803,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
                     : Collections.emptyList();
         } else {
             // Inventory drawer is ALREADY open — do NOT tap grid button (which would close it)!
-            emitStatus("Inventory already open", "Drawer detected open — scanning grid-immune island & drawer items...");
+            emitStatus("Inventory already open", "Drawer detected open — calibrating full playfield & scanning up to 250 items...");
             FroggyCore.VisionScanResult openScan = FroggyCore.scanDownsampledArgb(
                     frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, scanIsland, scanDrawer);
             profile = openScan.calibratedProfile;
@@ -799,7 +812,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
             lastDrawerFrame = frame1;
             if (openScan.houseCalibrated) {
                 emitStatus("Calibrated House",
-                        String.format(Locale.US, "Mushroom House calibrated at (%.2f, %.2f)", profile.house.u, profile.house.v));
+                        String.format(Locale.US, "Calibrated full playfield (sx=%.0f, sy=%.0f) & House (%.2f, %.2f)",
+                                profile.sx, profile.sy, profile.house.u, profile.house.v));
             }
         }
 
@@ -807,9 +821,8 @@ public class FroggyAccessibilityService extends AccessibilityService {
                 "Vision scan: " + detectedIsland.size() + " placed island item(s), "
                         + detectedDrawer.size() + " owned drawer card(s) visible on page 1.");
 
+        // Phase 1: Build exact gap-free pattern for ALL confirmed placed island items + Page-1 drawer cards
         List<FroggyCore.PlacedItem> placedItems = new ArrayList<>();
-        Map<String, double[]> drawerSlotCoords = new HashMap<>();
-
         if (scanIsland) {
             for (int i = 0; i < detectedIsland.size(); i++) {
                 FroggyCore.DetectedIslandItem blob = detectedIsland.get(i);
@@ -818,22 +831,13 @@ public class FroggyAccessibilityService extends AccessibilityService {
             }
         }
 
-        if (scanDrawer && !detectedDrawer.isEmpty()) {
-            int desiredDrawer = detectedDrawer.size();
-            if (cfg.drawerPages > 1 && detectedDrawer.size() >= 3 && cfg.maxDrawerItems > desiredDrawer) {
-                desiredDrawer = cfg.maxDrawerItems;
-            } else if (cfg.maxDrawerItems > 0 && desiredDrawer > cfg.maxDrawerItems) {
-                desiredDrawer = cfg.maxDrawerItems;
-            }
-            for (int i = 0; i < desiredDrawer; i++) {
-                FroggyCore.DetectedDrawerSlot card = detectedDrawer.get(i % detectedDrawer.size());
-                FroggyCore.ItemSpec spec = FroggyCore.syntheticVisionItem(i + 1, card.colorFamily, 0.065, false);
-                String uid = "drawer_" + (i + 1);
-                placedItems.add(new FroggyCore.PlacedItem(uid, spec, false, 0.0, 0.0));
-                if (i < detectedDrawer.size()) {
-                    drawerSlotCoords.put(uid, new double[] { card.screenX, card.screenY });
-                }
-            }
+        int page1DrawerTake = scanDrawer
+                ? Math.min(detectedDrawer.size(), cfg.maxDrawerItems > 0 ? cfg.maxDrawerItems : detectedDrawer.size())
+                : 0;
+        for (int i = 0; i < page1DrawerTake; i++) {
+            FroggyCore.DetectedDrawerSlot card = detectedDrawer.get(i);
+            FroggyCore.ItemSpec spec = FroggyCore.syntheticVisionItem(i + 1, card.colorFamily, 0.060, false);
+            placedItems.add(new FroggyCore.PlacedItem("drawer_" + (i + 1), spec, false, 0.0, 0.0));
         }
 
         if (placedItems.isEmpty()) {
@@ -842,7 +846,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
                             + "Make sure Froggy's World is visible with your island loaded and try again.");
         }
 
-        // Step 4: Solve optimal geometric pattern + seed-safe move plan
+        // Step 4: Solve optimal geometric pattern + seed-safe move plan (auto-scales density for 100-250+ items!)
         FroggyCore.OptimizationPlan plan = FroggyCore.optimizeLayout(
                 placedItems, cfg.pattern, profile, cfg.symmetry, cfg.plane);
 
@@ -854,100 +858,142 @@ public class FroggyAccessibilityService extends AccessibilityService {
         emitStatus("Moving " + plan.moves.size() + " items", planSummary);
         postStatusNotification("Organizing Froggy's World", planSummary + " Swipe Home or tap STOP to cancel.", true);
 
-        // Step 5: Execute live 3-stage hold-glide-settle drags with continuous safety checks
+        // Step 5: Execute Phase 1 drags (all placed island items + Page 1 drawer items)
         int executed = 0;
+        int drawerPlacedCount = 0;
         int drawerPageIdx = 0;
-        boolean drawerExhausted = false;
-        List<FroggyCore.DetectedDrawerSlot> currentDrawerSlots = new ArrayList<>(detectedDrawer);
+        boolean briskPacing = plan.moves.size() >= 45 || cfg.maxDrawerItems >= 45;
+        long interMoveSleepMs = briskPacing ? 210L : 330L;
+        List<FroggyCore.DetectedDrawerSlot> currentDrawerSlots = new ArrayList<>(detectedDrawer.subList(0, page1DrawerTake));
         boolean pannedNorth = false;
         double panShiftY = h * 0.16;
+        double safeDropMaxY = profile.bottomDrawerY - 38.0;
 
         for (int idx = 0; idx < plan.moves.size(); idx++) {
             FroggyCore.MoveStep mv = plan.moves.get(idx);
             checkContinue(true);
 
-            if ("PLACE_FROM_INVENTORY".equals(mv.action)) {
-                if (drawerExhausted) continue;
-
-                if (currentDrawerSlots.isEmpty()) {
-                    if (drawerPageIdx + 1 < cfg.drawerPages) {
-                        double drawerY = profile.bottomDrawerY + (h - profile.bottomDrawerY) * 0.42;
-                        emitStatus("Next drawer page...", "Swiping inventory drawer for more owned items...");
-                        swipeSync((float) (w * 0.84), (float) drawerY, (float) (w * 0.18), (float) drawerY, 400L, w, h);
-                        drawerPageIdx++;
-                        sleepSafe(550L, true);
-                        CapturedFrame nextFrame = captureScreenDownsampled(2);
-                        if (nextFrame != null) {
-                            double diff = FroggyCore.meanRegionDiffDownsampled(
-                                    lastDrawerFrame.dsArgb, nextFrame.dsArgb,
-                                    nextFrame.dsW, nextFrame.dsH, 0.06, 0.74, 0.94, 0.92);
-                            lastDrawerFrame = nextFrame;
-                            if (diff > 5.5) {
-                                currentDrawerSlots = new ArrayList<>(
-                                        FroggyCore.detectDrawerSlotsDownsampled(
-                                                nextFrame.dsArgb, nextFrame.dsW, nextFrame.dsH, nextFrame.downsample, profile, 5));
-                            }
-                        }
-                    }
-                    if (currentDrawerSlots.isEmpty()) {
-                        drawerExhausted = true;
-                        emitStatus("Drawer complete", "No more owned cards visible in drawer — finishing remaining moves.");
-                        continue;
-                    }
-                }
-            }
-
             String progressText = (idx + 1) + "/" + plan.moves.size() + " " + cfg.pattern;
             String logDetail = "Move " + (idx + 1) + "/" + plan.moves.size() + " [" + mv.action + "] " + mv.itemName;
             emitStatus(progressText, logDetail + (mv.stashDetour ? " (Stash detour)" : ""));
-            postStatusNotification("Froggy Autopilot (" + (idx + 1) + "/" + plan.moves.size() + ")", logDetail, true);
+            if (idx % 3 == 0 || idx == plan.moves.size() - 1) {
+                postStatusNotification("Froggy Autopilot (" + (idx + 1) + "/" + plan.moves.size() + ")", logDetail, true);
+            }
 
             if (mv.panCameraNorthFirst && !pannedNorth) {
-                swipeSync((float) (w * 0.5), (float) (h * 0.60), (float) (w * 0.5), (float) (h * 0.60 - panShiftY), 380L, w, h);
+                // Start camera pan in left ocean margin so it never grabs a centered ornamental!
+                swipeSync((float) (w * 0.06), (float) (h * 0.56), (float) (w * 0.06), (float) (h * 0.56 - panShiftY), 380L, w, h);
                 pannedNorth = true;
-                sleepSafe(260L, true);
+                sleepSafe(240L, true);
             } else if (!mv.panCameraNorthFirst && pannedNorth) {
-                swipeSync((float) (w * 0.5), (float) (h * 0.44), (float) (w * 0.5), (float) (h * 0.44 + panShiftY), 380L, w, h);
+                swipeSync((float) (w * 0.06), (float) (h * 0.40), (float) (w * 0.06), (float) (h * 0.40 + panShiftY), 380L, w, h);
                 pannedNorth = false;
-                sleepSafe(260L, true);
+                sleepSafe(240L, true);
             }
 
             double yAdj = pannedNorth ? -panShiftY : 0.0;
 
             if ("PLACE_FROM_INVENTORY".equals(mv.action)) {
-                // Pull right-to-left so removing a 1x card on the right never shifts cards to its left!
+                if (currentDrawerSlots.isEmpty()) continue;
                 FroggyCore.DetectedDrawerSlot card = currentDrawerSlots.remove(currentDrawerSlots.size() - 1);
                 double[] startPx = new double[] { card.screenX, card.screenY };
-
                 double[] targetPx = mv.waypointsScreen.get(mv.waypointsScreen.size() - 1);
+                double destY = Math.min(safeDropMaxY, targetPx[1] + yAdj);
                 double[] pullMid = new double[] {
                         startPx[0],
                         Math.min(startPx[1] - 180.0, profile.bottomDrawerY - 120.0)
                 };
-                List<double[]> pathPx = Arrays.asList(
-                        startPx,
-                        pullMid,
-                        new double[] { targetPx[0], targetPx[1] + yAdj }
-                );
-                holdAndGlideSync(pathPx, w, h);
+                List<double[]> pathPx = Arrays.asList(startPx, pullMid, new double[] { targetPx[0], destY });
+                holdAndGlideSync(pathPx, w, h, briskPacing);
                 executed++;
+                drawerPlacedCount++;
             } else {
                 List<double[]> pathPx = new ArrayList<>(mv.waypointsScreen.size());
-                for (double[] pt : mv.waypointsScreen) {
-                    pathPx.add(new double[] { pt[0], pt[1] + yAdj });
+                for (int k = 0; k < mv.waypointsScreen.size(); k++) {
+                    double[] pt = mv.waypointsScreen.get(k);
+                    double py = pt[1] + yAdj;
+                    if (k == mv.waypointsScreen.size() - 1) {
+                        py = Math.min(safeDropMaxY, py);
+                    }
+                    pathPx.add(new double[] { pt[0], py });
                 }
-                holdAndGlideSync(pathPx, w, h);
+                holdAndGlideSync(pathPx, w, h, briskPacing);
                 executed++;
             }
 
-            sleepSafe(340L, true);
+            sleepSafe(interMoveSleepMs, true);
         }
 
         if (pannedNorth) {
-            swipeSync((float) (w * 0.5), (float) (h * 0.44), (float) (w * 0.5), (float) (h * 0.44 + panShiftY), 380L, w, h);
+            swipeSync((float) (w * 0.06), (float) (h * 0.40), (float) (w * 0.06), (float) (h * 0.40 + panShiftY), 380L, w, h);
+            pannedNorth = false;
+            sleepSafe(240L, true);
         }
 
-        String doneMsg = "Completed! Arranged " + executed + " moves into " + cfg.pattern + " (0 seeds reverted).";
+        // Phase 2: Automatic Multi-Page Drawer Continuation Waves (streams remaining owned drawer pages up to 250 items!)
+        if (scanDrawer && drawerPlacedCount < cfg.maxDrawerItems && cfg.drawerPages > 1 && !detectedDrawer.isEmpty()) {
+            List<double[]> occupiedUv = new ArrayList<>(plan.finalTargetsIsland);
+            List<Double> occupiedRad = new ArrayList<>(plan.finalRadii);
+            double drawerY = profile.bottomDrawerY + (h - profile.bottomDrawerY) * 0.42;
+
+            while (drawerPlacedCount < cfg.maxDrawerItems && drawerPageIdx + 1 < cfg.drawerPages) {
+                checkContinue(true);
+                emitStatus("Drawer page " + (drawerPageIdx + 2) + "...",
+                        "Swiping inventory drawer to page " + (drawerPageIdx + 2) + " (" + executed + " moved so far)...");
+                swipeSync((float) (w * 0.84), (float) drawerY, (float) (w * 0.18), (float) drawerY, 390L, w, h);
+                drawerPageIdx++;
+                sleepSafe(520L, true);
+
+                CapturedFrame nextFrame = captureScreenDownsampled(2);
+                if (nextFrame == null) break;
+                double diff = FroggyCore.meanRegionDiffDownsampled(
+                        lastDrawerFrame.dsArgb, nextFrame.dsArgb,
+                        nextFrame.dsW, nextFrame.dsH, 0.06, 0.74, 0.94, 0.92);
+                lastDrawerFrame = nextFrame;
+                if (diff <= 5.0) {
+                    emitStatus("Drawer end reached", "Reached end of owned inventory drawer.");
+                    break;
+                }
+
+                List<FroggyCore.DetectedDrawerSlot> waveCards = new ArrayList<>(
+                        FroggyCore.detectDrawerSlotsDownsampled(
+                                nextFrame.dsArgb, nextFrame.dsW, nextFrame.dsH, nextFrame.downsample, profile, 5));
+                if (waveCards.isEmpty()) break;
+
+                int remainingBudget = cfg.maxDrawerItems - drawerPlacedCount;
+                if (waveCards.size() > remainingBudget) {
+                    waveCards = new ArrayList<>(waveCards.subList(0, remainingBudget));
+                }
+
+                List<double[]> waveSlots = FroggyCore.planContinuationWaveSlots(
+                        occupiedUv, occupiedRad, waveCards.size(), cfg.pattern, profile, cfg.symmetry, cfg.plane);
+
+                for (int k = 0; k < waveCards.size() && k < waveSlots.size(); k++) {
+                    checkContinue(true);
+                    // Pull right-to-left so cards on left don't shift
+                    FroggyCore.DetectedDrawerSlot card = waveCards.get(waveCards.size() - 1 - k);
+                    double[] target = waveSlots.get(k);
+                    double[] startPx = new double[] { card.screenX, card.screenY };
+                    double[] pullMid = new double[] {
+                            startPx[0],
+                            Math.min(startPx[1] - 180.0, profile.bottomDrawerY - 120.0)
+                    };
+                    double destY = Math.min(safeDropMaxY, target[1]);
+
+                    String prog = "Wave p" + (drawerPageIdx + 1) + " #" + (executed + 1);
+                    emitStatus(prog, "Placing page " + (drawerPageIdx + 1) + " item #" + (executed + 1));
+                    holdAndGlideSync(Arrays.asList(startPx, pullMid, new double[] { target[0], destY }), w, h, true);
+                    occupiedUv.add(new double[] { target[2], target[3] });
+                    occupiedRad.add(target[4]);
+                    executed++;
+                    drawerPlacedCount++;
+                    sleepSafe(interMoveSleepMs, true);
+                }
+            }
+        }
+
+        String doneMsg = "Completed! Arranged " + executed + " moves (" + detectedIsland.size()
+                + " island + " + drawerPlacedCount + " drawer) into " + cfg.pattern + " (0 seeds reverted).";
         emitStatus("Done! (" + executed + " moved)", doneMsg);
         postStatusNotification("Froggy's World Organized!", doneMsg, false);
     }
@@ -1313,7 +1359,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
      * Continuous 3-stage WebGL drag with strictly non-zero path lengths (>= 2.1px) and exact
      * endpoint continuity across stages, plus automatic single-stroke fallback on transient cancel.
      */
-    private void holdAndGlideSync(List<double[]> waypointsPx, int w, int h) {
+    private void holdAndGlideSync(List<double[]> waypointsPx, int w, int h, boolean brisk) {
         if (waypointsPx == null || waypointsPx.size() < 2) return;
 
         float x0 = clampCoord(waypointsPx.get(0)[0], w);
@@ -1328,14 +1374,17 @@ public class FroggyAccessibilityService extends AccessibilityService {
         float xnm = clampCoord(xn - dirX, w);
         float ynm = clampCoord(yn - dirY, h);
 
-        // Stage 1: Non-zero micro-dwell grab (260ms, well inside 24px touchSlop)
+        long holdDurMs = brisk ? 220L : 260L;
+        long settleDurMs = brisk ? 85L : 110L;
+
+        // Stage 1: Non-zero micro-dwell grab (well inside 24px touchSlop)
         Path holdPath = new Path();
         holdPath.moveTo(x0, y0);
         holdPath.lineTo(x0m, y0m);
-        GestureDescription.StrokeDescription stage1 = new GestureDescription.StrokeDescription(holdPath, 0L, 260L, true);
+        GestureDescription.StrokeDescription stage1 = new GestureDescription.StrokeDescription(holdPath, 0L, holdDurMs, true);
         if (!dispatchGestureSync(new GestureDescription.Builder().addStroke(stage1).build(), 3000L)) {
             checkContinue(true);
-            sleepSafe(220L, true);
+            sleepSafe(200L, true);
             singleStrokeFallbackDrag(waypointsPx, w, h);
             return;
         }
@@ -1356,20 +1405,22 @@ public class FroggyAccessibilityService extends AccessibilityService {
         totalPx += Math.hypot(xnm - prevX, ynm - prevY);
         glidePath.lineTo(xnm, ynm);
 
-        long glideDurMs = Math.max(560L, Math.min(1150L, (long) (totalPx * 0.65)));
+        long glideDurMs = brisk
+                ? Math.max(420L, Math.min(880L, (long) (totalPx * 0.52)))
+                : Math.max(560L, Math.min(1150L, (long) (totalPx * 0.65)));
         GestureDescription.StrokeDescription stage2 = stage1.continueStroke(glidePath, 0L, glideDurMs, true);
         if (!dispatchGestureSync(new GestureDescription.Builder().addStroke(stage2).build(), glideDurMs + 3000L)) {
             checkContinue(true);
-            sleepSafe(220L, true);
+            sleepSafe(200L, true);
             singleStrokeFallbackDrag(waypointsPx, w, h);
             return;
         }
 
-        // Stage 3: Non-zero micro-settle & lift (110ms) starting identically at (xnm, ynm) -> (xn, yn)
+        // Stage 3: Non-zero micro-settle & lift starting identically at (xnm, ynm) -> (xn, yn)
         Path settlePath = new Path();
         settlePath.moveTo(xnm, ynm);
         settlePath.lineTo(xn, yn);
-        GestureDescription.StrokeDescription stage3 = stage2.continueStroke(settlePath, 0L, 110L, false);
+        GestureDescription.StrokeDescription stage3 = stage2.continueStroke(settlePath, 0L, settleDurMs, false);
         dispatchGestureSync(new GestureDescription.Builder().addStroke(stage3).build(), 3000L);
     }
 

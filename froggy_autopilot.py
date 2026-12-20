@@ -1386,7 +1386,7 @@ class FroggyVisionScanner:
         cls,
         img: PurePngImage,
         profile: fgs.IslandProfile,
-        max_items: int = 45,
+        max_items: int = 250,
     ) -> List[DetectedIslandItem]:
         """
         Segments already-placed ornamentals on Froggy's island by estimating the island's

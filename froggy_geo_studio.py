@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 
@@ -661,20 +661,36 @@ def _generate_concentric(
     # Distribute items into concentric rings based on circumference capacity
     rings: List[Tuple[float, List[CatalogItem]]] = []
     flat = [it for grp in tiers for it in grp]
-    base_radii = [0.24, 0.43, 0.62, 0.79, 0.89]
+    avg_rad_all = sum(it.footprint_radius for it in flat) / max(1, n)
+    spot_r = min(0.055, avg_rad_all)
     idx = 0
     ring_idx = 0
-    while idx < n:
-        r = base_radii[ring_idx] if ring_idx < len(base_radii) else min(0.88, 0.24 + 0.17 * ring_idx)
-        avg_rad = sum(it.footprint_radius for it in flat[idx : min(n, idx + 8)]) / max(1, min(n, idx + 8) - idx)
-        # Estimate valid circumference fraction (~75% due to house/stash)
-        cap = max(max(3, symmetry) if ring_idx == 0 and n >= symmetry else 4, int((2.0 * math.pi * r * 0.74) / max(0.11, 2.25 * avg_rad)))
-        if ring_idx >= 3:
-            cap = max(cap, n - idx)
-        chunk = flat[idx : idx + cap]
-        rings.append((r, chunk))
-        idx += len(chunk)
-        ring_idx += 1
+    if n <= 42:
+        base_radii = [0.24, 0.43, 0.62, 0.79, 0.89]
+        while idx < n:
+            r = base_radii[ring_idx] if ring_idx < len(base_radii) else min(0.88, 0.24 + 0.17 * ring_idx)
+            avg_rad = sum(it.footprint_radius for it in flat[idx : min(n, idx + 8)]) / max(1, min(n, idx + 8) - idx)
+            cap = max(max(3, symmetry) if ring_idx == 0 and n >= symmetry else 4, int((2.0 * math.pi * r * 0.74) / max(0.11, 2.25 * avg_rad)))
+            if ring_idx >= 3:
+                cap = max(cap, n - idx)
+            chunk = flat[idx : idx + cap]
+            rings.append((r, chunk))
+            idx += len(chunk)
+            ring_idx += 1
+    else:
+        dr_step = max(0.065, 2.15 * avg_rad_all)
+        r_cur = 0.16
+        while idx < n:
+            r = min(0.90, r_cur)
+            avg_rad = sum(it.footprint_radius for it in flat[idx : min(n, idx + 12)]) / max(1, min(n, idx + 12) - idx)
+            cap = max(max(4, symmetry) if ring_idx == 0 and n >= symmetry else 6, int((2.0 * math.pi * r * 0.78) / max(0.045, 2.10 * avg_rad)))
+            if r >= 0.885 or ring_idx >= 11:
+                cap = max(cap, n - idx)
+            chunk = flat[idx : idx + cap]
+            rings.append((r, chunk))
+            idx += len(chunk)
+            ring_idx += 1
+            r_cur += dr_step
 
     slots: List[PatternSlot] = []
     slot_id = 0
@@ -689,16 +705,15 @@ def _generate_concentric(
             a = center_u + radius * math.cos(theta)
             b = center_v + radius * math.sin(theta)
             u, v = _point_plane_transform(a, b, plane, profile)
-            if profile.is_valid_spot(u, v, r=0.055, margin=0.008):
+            if profile.is_valid_spot(u, v, r=spot_r, margin=0.005):
                 valid_pts.append((theta, u, v))
         if len(valid_pts) < k:
-            # Expand search radially nearby if tight
-            for dr in (0.07, -0.07, 0.13, -0.13):
-                rr = max(0.12, min(0.86, radius + dr))
-                for s in range(48):
-                    theta = phase + 2.0 * math.pi * s / 48
+            for dr in (0.055, -0.055, 0.11, -0.11):
+                rr = max(0.10, min(0.89, radius + dr))
+                for s in range(64):
+                    theta = phase + 2.0 * math.pi * s / 64
                     u, v = _point_plane_transform(center_u + rr * math.cos(theta), center_v + rr * math.sin(theta), plane, profile)
-                    if profile.is_valid_spot(u, v, r=0.055, margin=0.006):
+                    if profile.is_valid_spot(u, v, r=spot_r, margin=0.004):
                         valid_pts.append((theta, u, v))
         if not valid_pts:
             valid_pts = [(2.0 * math.pi * i / max(1, k), 0.3 * math.cos(i), 0.3 * math.sin(i)) for i in range(k)]
@@ -737,24 +752,29 @@ def _generate_phyllotaxis(
     ordered = sorted(items, key=lambda it: (it.footprint_radius, it.height_tier, it.color_family))
     slots: List[PatternSlot] = []
     # Adaptive Vogel spiral spacing scaled to total footprint area
-    total_area = sum(math.pi * (it.footprint_radius + 0.012) ** 2 for it in ordered)
-    scale_c = max(0.115, min(0.185, math.sqrt(max(0.12, total_area * 1.45) / max(1, n)) * 1.08))
+    total_area = sum(math.pi * (it.footprint_radius + min(0.012, it.footprint_radius * 0.20)) ** 2 for it in ordered)
+    avg_rad = sum(it.footprint_radius for it in ordered) / max(1, n)
+    min_scale_c = max(0.030, avg_rad * 1.25)
+    scale_c = max(min_scale_c, min(0.185, math.sqrt(max(0.06, total_area * 1.42) / max(1, n)) * 1.05))
     phase_offset = (symmetry % 12) * 0.21
 
     k = 1
-    while len(slots) < n and k < 1200:
+    resets = 0
+    k_limit = max(1500, n * 45)
+    while len(slots) < n and k < k_limit:
         it = ordered[len(slots)]
         r = scale_c * math.sqrt(k)
-        if r > 0.88:
+        if r > 0.90 and resets < 18:
             # Gently wrap scale down if dense
             scale_c *= 0.90
             k = 1
             slots.clear()
+            resets += 1
             continue
         theta = k * GOLDEN_ANGLE + phase_offset
         u, v = _point_plane_transform(r * math.cos(theta), r * math.sin(theta), plane, profile)
         k += 1
-        if not profile.is_valid_spot(u, v, r=it.footprint_radius, margin=0.008):
+        if not profile.is_valid_spot(u, v, r=it.footprint_radius, margin=0.004):
             continue
         # Quick pre-spacing against already placed spiral points
         if any(math.hypot(u - s.u, v - s.v) < (it.footprint_radius + s.r_hint) * 0.88 for s in slots):
@@ -810,8 +830,8 @@ def _generate_hex_lattice(
     avg_r = sum(it.footprint_radius for it in items) / max(1, n)
     # Find largest hexagonal pitch a that yields >= n valid nodes
     best_nodes: List[Tuple[float, float, int, int]] = []
-    pitch = max(0.32, avg_r * 3.4)
-    min_pitch = max(0.115, avg_r * 1.95)
+    pitch = max(0.28, avg_r * 3.4)
+    min_pitch = max(0.036, avg_r * 1.82)
     rot = (symmetry % 6) * (math.pi / 18.0)
     cos_r, sin_r = math.cos(rot), math.sin(rot)
 
@@ -825,7 +845,7 @@ def _generate_hex_lattice(
                 rx = ax * cos_r - ay * sin_r
                 ry = ax * sin_r + ay * cos_r
                 u, v = _point_plane_transform(rx, ry, plane, profile)
-                if profile.is_valid_spot(u, v, r=avg_r * 0.9, margin=0.008):
+                if profile.is_valid_spot(u, v, r=avg_r * 0.88, margin=0.004):
                     nodes.append((u, v, q, s))
         if len(nodes) >= n:
             best_nodes = nodes
@@ -885,8 +905,8 @@ def _generate_diamond_grid(
 ) -> List[PatternSlot]:
     n = len(items)
     avg_r = sum(it.footprint_radius for it in items) / max(1, n)
-    pitch = max(0.32, avg_r * 3.4)
-    min_pitch = max(0.115, avg_r * 1.95)
+    pitch = max(0.28, avg_r * 3.4)
+    min_pitch = max(0.036, avg_r * 1.82)
     best_nodes: List[Tuple[float, float, int, int]] = []
 
     while pitch >= min_pitch:
@@ -897,7 +917,7 @@ def _generate_diamond_grid(
                 a = gi * pitch
                 b = gj * pitch
                 u, v = _point_plane_transform(a, b, plane, profile)
-                if profile.is_valid_spot(u, v, r=avg_r * 0.9, margin=0.008):
+                if profile.is_valid_spot(u, v, r=avg_r * 0.88, margin=0.004):
                     nodes.append((u, v, gi, gj))
         if len(nodes) >= n:
             best_nodes = nodes
@@ -964,39 +984,39 @@ def _generate_star_rose(
     petals = _color_alternating_order([it for it in items if it.category not in ("statue", "structure", "recreation", "tree")])
     ordered_items = focal + petals
 
+    avg_rad = sum(it.footprint_radius for it in items) / max(1, n)
+    spot_r = min(0.055, avg_rad)
     # Sample Rhodonea curve r(theta) = r_base + r_amp * cos(k * theta)
     # First collect the k_pts outer star apices
     candidates: List[Tuple[float, float, int, str]] = []
     for p in range(k_pts):
         theta = 2.0 * math.pi * p / k_pts - math.pi / 2.0
-        for rad in (0.76, 0.66, 0.56):
+        for rad in (0.80, 0.70, 0.58):
             u, v = _point_plane_transform(rad * math.cos(theta), rad * math.sin(theta), plane, profile)
-            if profile.is_valid_spot(u, v, r=0.065, margin=0.008):
+            if profile.is_valid_spot(u, v, r=min(0.065, avg_rad), margin=0.005):
                 candidates.append((u, v, p + 1, f"Star Apex {p + 1}"))
                 break
 
     # Trace rose curve densely for remaining items
     remaining = max(0, n - len(candidates))
-    dense = max(180, remaining * 10)
+    dense = max(240, remaining * 10)
     rose_pts: List[Tuple[float, float, int, str]] = []
-    for s in range(dense):
-        theta = 2.0 * math.pi * s / dense - math.pi / 2.0
-        # Double-layered petal curve if many items
-        r = 0.24 + 0.54 * abs(math.cos(0.5 * k_pts * theta))
-        u, v = _point_plane_transform(r * math.cos(theta), r * math.sin(theta), plane, profile)
-        if profile.is_valid_spot(u, v, r=0.055, margin=0.008):
-            arm = int(((theta + math.pi / 2.0) % (2.0 * math.pi)) / (2.0 * math.pi / k_pts)) + 1
-            rose_pts.append((u, v, arm, f"Petal {arm}"))
-
-    # Add inner rose shell if needed
-    if len(rose_pts) < remaining * 2:
+    shells = (
+        ((0.28, 0.54, False), (0.20, 0.44, True), (0.14, 0.34, False), (0.12, 0.22, True))
+        if n > 48
+        else ((0.24, 0.54, False), (0.18, 0.34, True))
+    )
+    for sh_idx, (r_base, r_amp, use_sin) in enumerate(shells):
+        if sh_idx > 0 and len(rose_pts) >= remaining * 2 and n <= 48:
+            break
         for s in range(dense):
-            theta = 2.0 * math.pi * s / dense
-            r = 0.18 + 0.34 * abs(math.sin(0.5 * k_pts * theta))
+            theta = 2.0 * math.pi * s / dense - math.pi / 2.0
+            wave = abs(math.sin(0.5 * k_pts * theta)) if use_sin else abs(math.cos(0.5 * k_pts * theta))
+            r = r_base + r_amp * wave
             u, v = _point_plane_transform(r * math.cos(theta), r * math.sin(theta), plane, profile)
-            if profile.is_valid_spot(u, v, r=0.055, margin=0.006):
-                arm = (s % k_pts) + 1
-                rose_pts.append((u, v, arm, f"Inner Petal {arm}"))
+            if profile.is_valid_spot(u, v, r=spot_r, margin=0.004):
+                arm = int(((theta + math.pi / 2.0) % (2.0 * math.pi)) / (2.0 * math.pi / k_pts)) + 1
+                rose_pts.append((u, v, arm, f"{'Petal' if sh_idx == 0 else 'Inner Petal'} {arm}"))
 
     picked = list(candidates[:n])
     need = n - len(picked)
@@ -1056,7 +1076,13 @@ def _generate_heart(
         return _screen_unit_to_island(nx, ny, profile, scale=0.88)
 
     # Generate nested concentric heart contours resampled by arc length
-    scales = [0.86, 0.60, 0.36] if n > 16 else ([0.84, 0.54] if n > 10 else [0.78])
+    avg_rad = sum(it.footprint_radius for it in ordered) / max(1, n)
+    spot_r = min(0.055, avg_rad)
+    scales = (
+        [0.90, 0.77, 0.64, 0.51, 0.38, 0.25]
+        if n > 90
+        else ([0.88, 0.70, 0.52, 0.34] if n > 45 else ([0.86, 0.60, 0.36] if n > 16 else ([0.84, 0.54] if n > 10 else [0.78])))
+    )
     shell_points: List[Tuple[float, float, int]] = []
     per_shell_alloc: List[int] = []
     weights = [s for s in scales]
@@ -1071,9 +1097,9 @@ def _generate_heart(
     for shell_idx, (sc, cnt) in enumerate(zip(scales, per_shell_alloc)):
         if cnt <= 0:
             continue
-        samples = 360
+        samples = max(360, cnt * 8)
         raw_pts = [heart_xy(2.0 * math.pi * i / samples, sc) for i in range(samples)]
-        valid = [pt for pt in raw_pts if profile.is_valid_spot(pt[0], pt[1], r=0.055, margin=0.008)]
+        valid = [pt for pt in raw_pts if profile.is_valid_spot(pt[0], pt[1], r=spot_r, margin=0.005)]
         if not valid:
             valid = [profile.clamp_to_island(pt[0], pt[1], r=0.06) for pt in raw_pts]
         # Arc-length cumulative table
@@ -1148,49 +1174,57 @@ def _generate_themed_zones(
             smallest = min(zone_names, key=lambda zn: len(buckets[zn]))
             buckets[smallest].append(buckets[z].pop())
 
-    # Generate structured geometric sub-patterns per quadrant
+    # Generate structured geometric sub-patterns per quadrant (scaled dynamically for 100-250+ items)
     zone_generators: Dict[str, List[Tuple[float, float]]] = {}
+    n_tot = len(items)
+    avg_rad_z = sum(it.footprint_radius for it in items) / max(1, n_tot)
+    spot_r = min(0.060, avg_rad_z)
+    grid_side = max(6, int(math.ceil(math.sqrt(n_tot) * 0.85)))
+    step_ne = 0.72 / max(5, grid_side - 1)
 
-    # 1. NE Orchard & Park (u in [0.02..0.44], v in [-0.82..-0.12], avoiding Stash at (0.62, -0.32))
     ne_pts: List[Tuple[float, float]] = []
-    for row in range(6):
-        for col in range(6):
-            u = 0.05 + col * 0.14 + (0.07 if row % 2 else 0.0)
-            v = -0.78 + row * 0.13
-            if profile.is_valid_spot(u, v, r=0.075, margin=0.01):
+    for row in range(grid_side):
+        for col in range(grid_side):
+            u = 0.04 + col * step_ne + (step_ne * 0.5 if row % 2 else 0.0)
+            v = -0.80 + row * step_ne
+            if profile.is_valid_spot(u, v, r=spot_r, margin=0.006):
                 ne_pts.append((u, v))
     ne_pts.sort(key=lambda p: math.hypot(p[0] - 0.22, p[1] + 0.52))
     zone_generators["NE Orchard & Park"] = ne_pts
 
-    # 2. SW Moon Garden crescent (u in [-0.80..-0.05], v in [0.12..0.82])
     sw_pts: List[Tuple[float, float]] = []
-    for ring_r in (0.28, 0.48, 0.68):
-        for step in range(14):
-            theta = math.pi * 0.55 + (math.pi * 0.42) * (step / 13.0)
+    sw_rings = 5 if n_tot > 60 else 3
+    sw_steps = max(14, grid_side * 2)
+    for ri in range(sw_rings):
+        ring_r = 0.22 + (0.58 * ri) / max(1, sw_rings - 1)
+        for step in range(sw_steps):
+            theta = math.pi * 0.52 + (math.pi * 0.45) * (step / max(1, sw_steps - 1))
             u = -0.05 + ring_r * math.cos(theta)
             v = 0.05 + ring_r * math.sin(theta)
-            if profile.is_valid_spot(u, v, r=0.06, margin=0.01):
+            if profile.is_valid_spot(u, v, r=spot_r, margin=0.006):
                 sw_pts.append((u, v))
     zone_generators["SW Moon Garden"] = sw_pts
 
-    # 3. NW Guardian Shrine arc (u in [-0.82..-0.15], v in [-0.82..0.10], embracing Mushroom House)
     nw_pts: List[Tuple[float, float]] = []
-    for ring_r in (0.36, 0.54, 0.70):
-        for step in range(16):
-            theta = math.pi * 0.85 + (math.pi * 0.80) * (step / 15.0)
+    nw_rings = 5 if n_tot > 60 else 3
+    nw_steps = max(16, grid_side * 2)
+    for ri in range(nw_rings):
+        ring_r = 0.30 + (0.48 * ri) / max(1, nw_rings - 1)
+        for step in range(nw_steps):
+            theta = math.pi * 0.82 + (math.pi * 0.84) * (step / max(1, nw_steps - 1))
             u = profile.house.u + ring_r * math.cos(theta)
             v = profile.house.v + ring_r * math.sin(theta)
-            if profile.is_valid_spot(u, v, r=0.065, margin=0.01):
+            if profile.is_valid_spot(u, v, r=spot_r, margin=0.006):
                 nw_pts.append((u, v))
     zone_generators["NW Guardian Shrine"] = nw_pts
 
-    # 4. SE Lantern Walk + Nursery Row (u in [0.05..0.80], v in [0.05..0.78])
     se_pts: List[Tuple[float, float]] = []
-    for row in range(6):
-        for col in range(6):
-            u = 0.08 + col * 0.135
-            v = 0.08 + row * 0.135
-            if profile.is_valid_spot(u, v, r=0.06, margin=0.01):
+    step_se = 0.74 / max(5, grid_side - 1)
+    for row in range(grid_side):
+        for col in range(grid_side):
+            u = 0.06 + col * step_se
+            v = 0.06 + row * step_se
+            if profile.is_valid_spot(u, v, r=spot_r, margin=0.006):
                 se_pts.append((u, v))
     se_pts.sort(key=lambda p: (abs(p[0] - p[1]), p[0] + p[1]))
     zone_generators["SE Lantern Walk"] = se_pts
@@ -1246,12 +1280,13 @@ def relax_positions(
     if n == 0:
         return []
 
-    edge_pad = max(0.008, margin * 0.75)
+    edge_pad = max(0.004, margin * 0.75)
+    eff_iters = max(max_iters, min(720, 320 + n * 2))
 
-    for it in range(max_iters):
+    for it in range(eff_iters):
         # Taper anchor pull to 0 in final 45% of iterations so hard geometric constraints always win
-        if it < int(max_iters * 0.55):
-            spring = 0.14 * (1.0 - it / (max_iters * 0.55))
+        if it < int(eff_iters * 0.55):
+            spring = 0.14 * (1.0 - it / (eff_iters * 0.55))
         else:
             spring = 0.0
 
@@ -1318,6 +1353,15 @@ def relax_positions(
     return [(p[0], p[1]) for p in pts]
 
 
+def compute_density_scale(items: Sequence[CatalogItem]) -> float:
+    if not items:
+        return 1.0
+    raw_area = sum(math.pi * (it.footprint_radius + 0.012) ** 2 for it in items)
+    if raw_area <= 1.38:
+        return 1.0
+    return max(0.26, min(1.0, math.sqrt(1.38 / raw_area)))
+
+
 def generate_pattern_slots(
     items: Sequence[CatalogItem],
     pattern: str,
@@ -1347,12 +1391,16 @@ def generate_pattern_slots(
     else:
         slots = _generate_themed_zones(items, profile, symmetry, plane)
 
+    d_scale = compute_density_scale(items)
+    relax_margin = max(0.003, 0.012 * d_scale)
+    relax_iters = min(720, max(420, 300 + len(slots) * 2))
     relaxed = relax_positions(
         coords=[(s.u, s.v) for s in slots],
         anchors=[(s.anchor_u, s.anchor_v) for s in slots],
         radii=[s.r_hint for s in slots],
         profile=profile,
-        margin=0.012,
+        margin=relax_margin,
+        max_iters=relax_iters,
     )
     for s, (ru, rv) in zip(slots, relaxed):
         s.u, s.v = ru, rv
@@ -1600,14 +1648,20 @@ def _find_staging_spot(
     # Generate dense deterministic candidate coordinates across the entire island
     candidates: List[Tuple[float, float]] = []
     # Local rings around current position first
-    for rad in (0.16, 0.24, 0.34, 0.46, 0.60):
+    for rad in (0.14, 0.22, 0.32, 0.44, 0.58):
         for s in range(24):
             th = 2.0 * math.pi * s / 24.0
             candidates.append((ou + rad * math.cos(th), ov + rad * math.sin(th)))
-    # Global fine grid across island
-    for gi in range(-12, 13):
-        for gj in range(-12, 13):
-            candidates.append((gi * 0.072, gj * 0.072))
+    # Global fine grid across island (scales dynamically for 100-250+ packed items)
+    grid_step = min(0.072, max(0.034, mover_r * 1.15))
+    g_span = int(math.ceil(0.90 / grid_step))
+    for gi in range(-g_span, g_span + 1):
+        for gj in range(-g_span, g_span + 1):
+            candidates.append((gi * grid_step, gj * grid_step))
+    for rim_r in (0.87, 0.90):
+        for s in range(64):
+            th = 2.0 * math.pi * s / 64.0
+            candidates.append((rim_r * math.cos(th), rim_r * math.sin(th)))
 
     def collides_live(u: float, v: float, pad: float) -> bool:
         for j, pos in live_pos.items():
@@ -1628,13 +1682,14 @@ def _find_staging_spot(
         (True, True, margin),
         (True, False, margin),
         (False, True, margin),
-        (False, False, 0.004),
+        (False, False, min(0.004, margin)),
         (False, False, 0.001),
+        (False, False, 0.0),
     ):
         best_pt: Optional[Tuple[float, float]] = None
         best_score = float("inf")
         for u, v in candidates:
-            if not profile.is_valid_spot(u, v, r=mover_r, margin=max(0.004, pad)):
+            if not profile.is_valid_spot(u, v, r=mover_r, margin=min(0.004, max(0.001, pad))):
                 continue
             if check_drawer and profile.in_bottom_drawer_zone(u, v):
                 continue
@@ -1739,7 +1794,7 @@ def sequence_moves(
     stash_detours = 0
     drawer_pan_warnings = 0
     total_drag_px = 0.0
-    max_iters = max(30, n * 6 + 20)
+    max_iters = max(40, n * 8 + 40)
 
     for _ in range(max_iters):
         if len(finished) == n:
@@ -1959,14 +2014,27 @@ def optimize_layout(
     if not placed_items:
         raise ValueError("No ornamentals provided to optimize.")
 
-    cat_items = [pi.item for pi in placed_items]
+    raw_cat_items = [pi.item for pi in placed_items]
+    density_scale = compute_density_scale(raw_cat_items)
+    working_placed: List[PlacedItem] = []
+    for pi in placed_items:
+        if density_scale < 0.999:
+            scaled_item = dataclasses.replace(
+                pi.item,
+                footprint_radius=round(max(0.018, pi.item.footprint_radius * density_scale), 4),
+            )
+            working_placed.append(dataclasses.replace(pi, item=scaled_item))
+        else:
+            working_placed.append(pi)
+
+    cat_items = [pi.item for pi in working_placed]
     slots = generate_pattern_slots(cat_items, pattern=pattern, profile=profile, symmetry=symmetry, plane=plane)
-    n = len(placed_items)
+    n = len(working_placed)
 
     # Build role-aware + screen-drag-distance cost matrix for Hungarian matching
     cost_matrix: List[List[float]] = []
     naive_drag_px = 0.0
-    for i, pi in enumerate(placed_items):
+    for i, pi in enumerate(working_placed):
         row: List[float] = []
         sx_start, sy_start = profile.island_to_screen(pi.u, pi.v) if (pi.placed and pi.u is not None and pi.v is not None) else (profile.cx, profile.bottom_drawer_y)
         for j, sl in enumerate(slots):
@@ -1991,20 +2059,22 @@ def optimize_layout(
     # Final exact-radius collision polish pass on the assigned item->slot pairs
     assigned_coords = [(slots[assignment[i]].u, slots[assignment[i]].v) for i in range(n)]
     assigned_anchors = [(slots[assignment[i]].anchor_u, slots[assignment[i]].anchor_v) for i in range(n)]
-    assigned_radii = [placed_items[i].item.footprint_radius for i in range(n)]
+    assigned_radii = [working_placed[i].item.footprint_radius for i in range(n)]
+    relax_margin = max(0.003, 0.012 * density_scale)
+    relax_iters = min(720, max(420, 300 + n * 2))
 
     polished = relax_positions(
         coords=assigned_coords,
         anchors=assigned_anchors,
         radii=assigned_radii,
         profile=profile,
-        margin=0.012,
-        max_iters=420,
+        margin=relax_margin,
+        max_iters=relax_iters,
     )
 
     matched_records: List[Dict[str, Any]] = []
     optimized_direct_px = 0.0
-    for i, pi in enumerate(placed_items):
+    for i, pi in enumerate(working_placed):
         sl = slots[assignment[i]]
         tu, tv = polished[i]
         tsx, tsy = profile.island_to_screen(tu, tv)
@@ -2027,7 +2097,7 @@ def optimize_layout(
             }
         )
 
-    seq = sequence_moves(matched_records, profile=profile)
+    seq = sequence_moves(matched_records, profile=profile, live_margin=max(0.0015, 0.004 * density_scale))
     pct_saved = (
         round(100.0 * (naive_drag_px - optimized_direct_px) / naive_drag_px, 1)
         if naive_drag_px > 1.0
