@@ -1221,7 +1221,7 @@ public final class FroggyCore {
             rawArea += Math.PI * rr * rr;
         }
         if (rawArea <= 1.38) return 1.0;
-        return Math.max(0.26, Math.min(1.0, Math.sqrt(1.38 / rawArea)));
+        return Math.max(0.50, Math.min(1.0, Math.sqrt(1.38 / rawArea)));
     }
 
     public static List<PatternSlot> generatePatternSlots(
@@ -1676,7 +1676,7 @@ public final class FroggyCore {
             PlacedItem pi = placedItems.get(i);
             ItemSpec it = pi.item;
             if (densityScale < 0.999) {
-                double scaledR = Math.max(0.018, it.footprintRadius * densityScale);
+                double scaledR = Math.max(0.028, it.footprintRadius * densityScale);
                 ItemSpec scIt = new ItemSpec(it.id, it.name, it.category, it.weatherPool,
                         scaledR, it.heightTier, it.colorFamily, it.livingFlora);
                 catItems.add(scIt);
@@ -1778,7 +1778,7 @@ public final class FroggyCore {
         double dScale = computeDensityScale(dummy);
         List<ItemSpec> scaledDummy = new ArrayList<>(total);
         for (ItemSpec it : dummy) {
-            double sr = dScale < 0.999 ? Math.max(0.018, it.footprintRadius * dScale) : it.footprintRadius;
+            double sr = dScale < 0.999 ? Math.max(0.028, it.footprintRadius * dScale) : it.footprintRadius;
             scaledDummy.add(new ItemSpec(it.id, it.name, it.category, it.weatherPool, sr, it.heightTier, it.colorFamily, true));
         }
 
@@ -1806,7 +1806,7 @@ public final class FroggyCore {
             if (!taken[s]) {
                 newPts[filled][0] = allSlots.get(s).u;
                 newPts[filled][1] = allSlots.get(s).v;
-                newR[filled] = Math.max(0.018, 0.050 * dScale);
+                newR[filled] = Math.max(0.028, 0.050 * dScale);
                 filled++;
             }
         }
@@ -1815,7 +1815,7 @@ public final class FroggyCore {
             double[] cl = profile.clampToIsland(0.75 * Math.cos(th), 0.75 * Math.sin(th), 0.03, 0.006);
             newPts[filled][0] = cl[0];
             newPts[filled][1] = cl[1];
-            newR[filled] = Math.max(0.018, 0.050 * dScale);
+            newR[filled] = Math.max(0.028, 0.050 * dScale);
             filled++;
         }
 
@@ -2163,6 +2163,8 @@ public final class FroggyCore {
     public static final class DetectedIslandItem {
         public final double screenX;
         public final double screenY;
+        public final double grabX;
+        public final double grabY;
         public final double u;
         public final double v;
         public final String colorFamily;
@@ -2172,8 +2174,16 @@ public final class FroggyCore {
         public DetectedIslandItem(
                 double screenX, double screenY, double u, double v,
                 String colorFamily, double footprintRadius, int pixelArea) {
+            this(screenX, screenY, screenX, screenY, u, v, colorFamily, footprintRadius, pixelArea);
+        }
+
+        public DetectedIslandItem(
+                double screenX, double screenY, double grabX, double grabY, double u, double v,
+                String colorFamily, double footprintRadius, int pixelArea) {
             this.screenX = screenX;
             this.screenY = screenY;
+            this.grabX = grabX;
+            this.grabY = grabY;
             this.u = u;
             this.v = v;
             this.colorFamily = colorFamily;
@@ -2411,14 +2421,52 @@ public final class FroggyCore {
 
     public static boolean isInventoryDrawerOpenDownsampled(
             int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile) {
-        int yRef1 = Math.max(0, (int) ((profile.height * 0.46) / ds));
-        int yRef2 = Math.min(dsH, (int) ((profile.height * 0.63) / ds));
-        int lx1 = Math.max(0, (int) ((profile.width * 0.03) / ds));
-        int lx2 = Math.min(dsW, (int) ((profile.width * 0.14) / ds));
-        int rx1 = Math.max(0, (int) ((profile.width * 0.86) / ds));
-        int rx2 = Math.min(dsW, (int) ((profile.width * 0.97) / ds));
+        // Sample upper-left & upper-right sky/ocean margins (never occupied by the island diamond)
+        int[] ocean = sampleUpperOceanRef(dsArgb, dsW, dsH, ds, profile, 0.22, 0.40);
+        if (ocean == null) {
+            ocean = sampleUpperOceanRef(dsArgb, dsW, dsH, ds, profile, 0.42, 0.58);
+        }
+        if (ocean == null) return false;
+        int oceanR = ocean[0], oceanG = ocean[1], oceanB = ocean[2];
 
-        int maxRef = Math.max(32, (yRef2 - yRef1) * ((lx2 - lx1) + (rx2 - rx1)) + 16);
+        int by1 = Math.max(0, (int) ((profile.height * 0.78) / ds));
+        int by2 = Math.min(dsH, (int) ((profile.height * 0.88) / ds));
+        if (by2 <= by1 + 2) return false;
+
+        // Evaluate 3 horizontal zones: far-left wing, center tray, far-right wing.
+        // A full-width bottom drawer covers BOTH ocean corners; a loaded tapering island does not!
+        double[] centerStats = measureBottomBandZone(
+                dsArgb, dsW, ds, profile.width * 0.20, profile.width * 0.80, by1, by2, oceanR, oceanG, oceanB);
+        double[] leftStats = measureBottomBandZone(
+                dsArgb, dsW, ds, profile.width * 0.02, profile.width * 0.11, by1, by2, oceanR, oceanG, oceanB);
+        double[] rightStats = measureBottomBandZone(
+                dsArgb, dsW, ds, profile.width * 0.89, profile.width * 0.98, by1, by2, oceanR, oceanG, oceanB);
+        if (centerStats == null || leftStats == null || rightStats == null) return false;
+
+        double centerDiff = centerStats[0], centerLuma = centerStats[1];
+        double leftDiff = leftStats[0], rightDiff = rightStats[0];
+        double wingColorDist = Math.sqrt(
+                (leftStats[2] - rightStats[2]) * (leftStats[2] - rightStats[2])
+                        + (leftStats[3] - rightStats[3]) * (leftStats[3] - rightStats[3])
+                        + (leftStats[4] - rightStats[4]) * (leftStats[4] - rightStats[4]));
+        return centerDiff >= 0.55
+                && centerLuma >= 115.0
+                && leftDiff >= 0.55
+                && rightDiff >= 0.55
+                && wingColorDist <= 40.0;
+    }
+
+    private static int[] sampleUpperOceanRef(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, double y1Frac, double y2Frac) {
+        int yRef1 = Math.max(0, (int) ((profile.height * y1Frac) / ds));
+        int yRef2 = Math.min(dsH, (int) ((profile.height * y2Frac) / ds));
+        int lx1 = Math.max(0, (int) ((profile.width * 0.02) / ds));
+        int lx2 = Math.min(dsW, (int) ((profile.width * 0.10) / ds));
+        int rx1 = Math.max(0, (int) ((profile.width * 0.90) / ds));
+        int rx2 = Math.min(dsW, (int) ((profile.width * 0.98) / ds));
+        if (yRef2 <= yRef1 + 1 || (lx2 <= lx1 && rx2 <= rx1)) return null;
+
+        int maxRef = Math.max(32, (yRef2 - yRef1) * (Math.max(0, lx2 - lx1) + Math.max(0, rx2 - rx1)) + 16);
         int[] rr = new int[maxRef];
         int[] rg = new int[maxRef];
         int[] rb = new int[maxRef];
@@ -2441,37 +2489,233 @@ public final class FroggyCore {
                 refN++;
             }
         }
-        if (refN < 10) return false;
+        if (refN < 10) return null;
         Arrays.sort(rr, 0, refN);
         Arrays.sort(rg, 0, refN);
         Arrays.sort(rb, 0, refN);
         int mid = refN / 2;
-        int oceanR = rr[mid], oceanG = rg[mid], oceanB = rb[mid];
+        return new int[] { rr[mid], rg[mid], rb[mid] };
+    }
 
-        int bx1 = Math.max(0, (int) ((profile.width * 0.16) / ds));
-        int bx2 = Math.min(dsW, (int) ((profile.width * 0.84) / ds));
-        int by1 = Math.max(0, (int) ((profile.height * 0.76) / ds));
-        int by2 = Math.min(dsH, (int) ((profile.height * 0.88) / ds));
+    private static double[] measureBottomBandZone(
+            int[] dsArgb, int dsW, int ds, double x1Px, double x2Px, int by1, int by2,
+            int oceanR, int oceanG, int oceanB) {
+        int bx1 = Math.max(0, (int) (x1Px / ds));
+        int bx2 = Math.min(dsW, (int) (x2Px / ds));
+        if (bx2 <= bx1 + 1 || by2 <= by1 + 1) return null;
+        int cap = Math.max(16, (bx2 - bx1) * (by2 - by1) + 16);
+        int[] mr = new int[cap];
+        int[] mg = new int[cap];
+        int[] mb = new int[cap];
         int diffCnt = 0;
         int total = 0;
         double lumaSum = 0.0;
         for (int dy = by1; dy < by2; dy += 2) {
             int row = dy * dsW;
-            for (int dx = bx1; dx < bx2; dx += 2) {
+            for (int dx = bx1; dx < bx2 && total < cap; dx += 2) {
                 int c = dsArgb[row + dx];
                 int r = (c >> 16) & 0xFF;
                 int g = (c >> 8) & 0xFF;
                 int b = c & 0xFF;
                 double d = Math.sqrt((r - oceanR) * (r - oceanR) + (g - oceanG) * (g - oceanG) + (b - oceanB) * (b - oceanB));
-                if (d > 38.0) diffCnt++;
+                if (d > 36.0) diffCnt++;
                 lumaSum += 0.299 * r + 0.587 * g + 0.114 * b;
+                mr[total] = r;
+                mg[total] = g;
+                mb[total] = b;
                 total++;
             }
         }
-        if (total == 0) return false;
-        double diffRatio = (double) diffCnt / total;
-        double meanLuma = lumaSum / total;
-        return diffRatio >= 0.55 && meanLuma >= 115.0;
+        if (total < 6) return null;
+        Arrays.sort(mr, 0, total);
+        Arrays.sort(mg, 0, total);
+        Arrays.sort(mb, 0, total);
+        int mid = total / 2;
+        return new double[] { (double) diffCnt / total, lumaSum / total, mr[mid], mg[mid], mb[mid] };
+    }
+
+    public static boolean hasYellowPlacementGridDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile) {
+        int x1 = Math.max(0, (int) ((profile.width * 0.12) / ds));
+        int x2 = Math.min(dsW, (int) ((profile.width * 0.88) / ds));
+        int y1 = Math.max(0, (int) (profile.topHeaderY / ds));
+        int y2 = Math.min(dsH, (int) ((profile.bottomDrawerY - 24.0) / ds));
+        if (x2 <= x1 + 4 || y2 <= y1 + 4) return false;
+
+        boolean[] yMask = new boolean[dsW * dsH];
+        for (int dy = y1; dy < y2; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx++) {
+                int c = dsArgb[row + dx];
+                if (isYellowGridPixel((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)) {
+                    yMask[row + dx] = true;
+                }
+            }
+        }
+        int cnt = 0;
+        int minX = dsW, maxX = 0, minY = dsH, maxY = 0;
+        for (int dy = y1 + 1; dy < y2 - 1; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1 + 1; dx < x2 - 1; dx++) {
+                int idx = row + dx;
+                if (!yMask[idx]) continue;
+                boolean hasNb = yMask[idx - 1] || yMask[idx + 1]
+                        || yMask[idx - dsW] || yMask[idx + dsW]
+                        || yMask[idx - dsW - 1] || yMask[idx - dsW + 1]
+                        || yMask[idx + dsW - 1] || yMask[idx + dsW + 1];
+                if (hasNb) {
+                    cnt++;
+                    if (dx < minX) minX = dx;
+                    if (dx > maxX) maxX = dx;
+                    if (dy < minY) minY = dy;
+                    if (dy > maxY) maxY = dy;
+                }
+            }
+        }
+        if (cnt < 60) return false;
+        double spanX = (maxX - minX) * ds;
+        double spanY = (maxY - minY) * ds;
+        return spanX >= profile.width * 0.20 && spanY >= profile.height * 0.12;
+    }
+
+    public static double[] findBottomLeftEditButtonDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile) {
+        int x1 = Math.max(0, (int) ((profile.width * 0.03) / ds));
+        int x2 = Math.min(dsW, (int) ((profile.width * 0.25) / ds));
+        int y1 = Math.max(0, (int) ((profile.height * 0.78) / ds));
+        int y2 = Math.min(dsH, (int) ((profile.height * 0.95) / ds));
+        if (x2 <= x1 + 4 || y2 <= y1 + 4) return null;
+
+        int maxS = Math.max(32, (x2 - x1) * (y2 - y1) + 16);
+        int[] br = new int[maxS];
+        int[] bg = new int[maxS];
+        int[] bb = new int[maxS];
+        int sCnt = 0;
+        for (int dy = y1; dy < y2; dy += 2) {
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2 && sCnt < maxS; dx += 2) {
+                int c = dsArgb[row + dx];
+                br[sCnt] = (c >> 16) & 0xFF;
+                bg[sCnt] = (c >> 8) & 0xFF;
+                bb[sCnt] = c & 0xFF;
+                sCnt++;
+            }
+        }
+        if (sCnt < 12) return null;
+        Arrays.sort(br, 0, sCnt);
+        Arrays.sort(bg, 0, sCnt);
+        Arrays.sort(bb, 0, sCnt);
+        int bgR = br[sCnt / 2], bgG = bg[sCnt / 2], bgB = bb[sCnt / 2];
+
+        boolean[] mask = new boolean[dsW * dsH];
+        List<Integer> pts = new ArrayList<>();
+        for (int dy = y1; dy < y2; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx++) {
+                int c = dsArgb[row + dx];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                double d = Math.sqrt((r - bgR) * (r - bgR) + (g - bgG) * (g - bgG) + (b - bgB) * (b - bgB));
+                if (d > 38.0) {
+                    int idx = row + dx;
+                    mask[idx] = true;
+                    pts.add(idx);
+                }
+            }
+        }
+        if (pts.size() < 12) return null;
+
+        boolean[] visited = new boolean[dsW * dsH];
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        int dsArea = ds * ds;
+        double minArea = Math.pow(profile.width * 0.028, 2);
+        double maxArea = Math.pow(profile.width * 0.14, 2);
+        double bestScore = -1.0;
+        double bestX = 0.0, bestY = 0.0;
+
+        for (int seed : pts) {
+            if (visited[seed]) continue;
+            visited[seed] = true;
+            q.clear();
+            q.add(seed);
+            int cnt = 0;
+            double sx = 0.0, sy = 0.0;
+            int minX = dsW, maxX = 0, minY = dsH, maxY = 0;
+            while (!q.isEmpty()) {
+                int cur = q.poll();
+                int cx = cur % dsW;
+                int cy = cur / dsW;
+                cnt++;
+                sx += cx;
+                sy += cy;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
+                if (cx + 1 < x2 && mask[cur + 1] && !visited[cur + 1]) {
+                    visited[cur + 1] = true;
+                    q.add(cur + 1);
+                }
+                if (cx - 1 >= x1 && mask[cur - 1] && !visited[cur - 1]) {
+                    visited[cur - 1] = true;
+                    q.add(cur - 1);
+                }
+                if (cy + 1 < y2 && mask[cur + dsW] && !visited[cur + dsW]) {
+                    visited[cur + dsW] = true;
+                    q.add(cur + dsW);
+                }
+                if (cy - 1 >= y1 && mask[cur - dsW] && !visited[cur - dsW]) {
+                    visited[cur - dsW] = true;
+                    q.add(cur - dsW);
+                }
+            }
+            double origArea = cnt * dsArea;
+            if (origArea < minArea || origArea > maxArea) continue;
+            double bw = (maxX - minX + 1) * ds;
+            double bh = (maxY - minY + 1) * ds;
+            double aspect = bw / Math.max(1.0, bh);
+            if (aspect < 0.55 || aspect > 1.75) continue;
+            double cxPx = (sx / cnt) * ds;
+            double cyPx = (sy / cnt) * ds;
+            // Prefer compact circular/square icon buttons closer to lower-left (0.11*W, 0.90*H)
+            double distHint = Math.hypot((cxPx - profile.width * 0.11) / profile.width,
+                    (cyPx - profile.height * 0.90) / profile.height);
+            double score = origArea / (1.0 + 4.0 * distHint);
+            if (score > bestScore) {
+                bestScore = score;
+                bestX = cxPx;
+                bestY = cyPx;
+            }
+        }
+        return bestScore > 0.0 ? new double[] { bestX, bestY } : null;
+    }
+
+    public static double meanLocalPatchDiffDownsampled(
+            int[] a, int[] b, int dsW, int dsH, int ds, double screenX, double screenY, double radiusPx) {
+        if (a == null || b == null || a.length != b.length) return 0.0;
+        int cx = (int) Math.round(screenX / ds);
+        int cy = (int) Math.round(screenY / ds);
+        int rad = Math.max(2, (int) Math.round(radiusPx / ds));
+        int x1 = Math.max(0, cx - rad);
+        int x2 = Math.min(dsW - 1, cx + rad);
+        int y1 = Math.max(0, cy - rad);
+        int y2 = Math.min(dsH - 1, cy + rad);
+        double sum = 0.0;
+        int cnt = 0;
+        for (int dy = y1; dy <= y2; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1; dx <= x2; dx++) {
+                int ca = a[row + dx];
+                int cb = b[row + dx];
+                int dr = ((ca >> 16) & 0xFF) - ((cb >> 16) & 0xFF);
+                int dg = ((ca >> 8) & 0xFF) - ((cb >> 8) & 0xFF);
+                int db = (ca & 0xFF) - (cb & 0xFF);
+                sum += Math.sqrt(dr * dr + dg * dg + db * db);
+                cnt++;
+            }
+        }
+        return cnt > 0 ? sum / cnt : 0.0;
     }
 
     public static double meanRegionDiffDownsampled(
@@ -2754,14 +2998,17 @@ public final class FroggyCore {
 
         if (spanX > base.sx * 2.88 || spanY > base.sy * 2.88) {
             double newCx = 0.5 * (xLo + xHi);
-            double maxAllowedSy = Math.max(base.sy, (base.bottomDrawerY - base.topHeaderY - 24.0) / 2.64);
-            double newSx = Math.max(base.sx, Math.min(base.width * 0.46, spanX / 2.64));
-            double newSy = Math.max(base.sy, Math.min(maxAllowedSy, spanY / 2.64));
-            double maxSafeCy = base.bottomDrawerY - 24.0 - newSy * 1.32;
-            double minSafeCy = Math.max(base.topHeaderY + 16.0 + newSy * 1.18, base.height * 0.22);
+            double maxSafeSx = Math.max(base.sx, base.width * 0.345);
+            double safeTop = Math.max(base.topHeaderY + base.height * 0.012, base.height * 0.11);
+            double safeBot = base.bottomDrawerY - Math.max(24.0, base.height * 0.018);
+            double maxSafeSy = Math.max(base.sy, (safeBot - safeTop) / 2.817);
+            double newSx = Math.max(base.sx, Math.min(maxSafeSx, spanX / 2.64));
+            double newSy = Math.max(base.sy, Math.min(maxSafeSy, spanY / 2.64));
+            double minSafeCy = safeTop + newSy * 1.36;
+            double maxSafeCy = safeBot - newSy * 1.41;
             double newCy = (minSafeCy <= maxSafeCy)
                     ? Math.max(minSafeCy, Math.min(maxSafeCy, 0.5 * (yLo + yHi)))
-                    : 0.5 * (base.topHeaderY + base.bottomDrawerY);
+                    : 0.5 * (safeTop + safeBot);
             return base.withBounds(newCx, newCy, newSx, newSy);
         }
         return base;
@@ -2817,7 +3064,7 @@ public final class FroggyCore {
                 if (seNorm > profile.islandRadius * 1.02) {
                     outsideIsland[idx] = true;
                 }
-                if (!profile.isValidSpot(uv[0], uv[1], 0.018, 0.008)) continue;
+                if (!profile.isValidSpot(uv[0], uv[1], 0.026, 0.014)) continue;
                 validMask[idx] = true;
                 if (((dx + dy) & 1) == 0 && sampleCount < maxS) {
                     int c = dsArgb[idx];
@@ -3069,7 +3316,7 @@ public final class FroggyCore {
             }
         }
 
-        // 3. Color-coherent 4-connected superpixel BFS + fine isometric tile subdivision + (u, v) NMS
+        // 3. Color-coherent 4-connected superpixel BFS + whole-sprite isometric tile subdivision + (u, v) NMS
         boolean[] visited = new boolean[dsW * dsH];
         List<DetectedIslandItem> candidates = new ArrayList<>();
         ArrayDeque<Integer> q = new ArrayDeque<>();
@@ -3077,8 +3324,8 @@ public final class FroggyCore {
         int minCompOrigArea = 84;
         int minYellowCompOrigArea = 128;
         final int colorStepMaxSq = 44 * 44;
-        double cellW = Math.max(26.0, profile.width * 0.030);
-        double cellH = Math.max(20.0, cellW * 0.72);
+        double cellW = Math.max(36.0, profile.width * 0.048);
+        double cellH = Math.max(28.0, cellW * 0.76);
 
         for (int seed : fgPts) {
             if (visited[seed]) continue;
@@ -3132,7 +3379,7 @@ public final class FroggyCore {
             double spanW = (maxX - minX + 1) * ds;
             double spanH = (maxY - minY + 1) * ds;
 
-            if ((spanW > cellW * 1.42 || spanH > cellH * 1.42) && origArea > cellW * cellH * 0.48) {
+            if ((spanW > cellW * 1.48 || spanH > cellH * 1.48) && origArea > cellW * cellH * 0.60) {
                 Map<Long, List<Integer>> cells = new LinkedHashMap<>();
                 for (int pxIdx : compIdx) {
                     int gx = (int) (((pxIdx % dsW) * ds) / cellW);
@@ -3154,7 +3401,7 @@ public final class FroggyCore {
         // while cleanly keeping 100-250+ densely packed neighbor items distinct!
         candidates.sort((a, b) -> Integer.compare(b.pixelArea, a.pixelArea));
         List<DetectedIslandItem> blobs = new ArrayList<>();
-        double minUvSep = 0.045;
+        double minUvSep = 0.052;
         for (DetectedIslandItem cand : candidates) {
             boolean dup = false;
             for (DetectedIslandItem ex : blobs) {
@@ -3176,6 +3423,7 @@ public final class FroggyCore {
             IslandProfile profile, List<DetectedIslandItem> out) {
         int cnt = pixels.size();
         double sumX = 0.0, sumY = 0.0, sumR = 0.0, sumG = 0.0, sumB = 0.0;
+        int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
         for (int idx : pixels) {
             int cx = idx % dsW;
             int cy = idx / dsW;
@@ -3185,15 +3433,206 @@ public final class FroggyCore {
             sumR += (c >> 16) & 0xFF;
             sumG += (c >> 8) & 0xFF;
             sumB += c & 0xFF;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
         }
         double meanX = (sumX / cnt) * ds;
         double meanY = (sumY / cnt) * ds;
-        double[] uv = profile.screenToIsland(meanX, meanY);
+        double grabX = meanX;
+        double grabY = meanY;
+
+        // Tall 2.5D isometric sprites (trees, telescopes, streetlamps, statues) stand upward from
+        // their grid tile: target the lower 35% base foot so drags hit the actual tile hitbox!
+        if ((maxY - minY + 1) * ds > 36) {
+            int baseYCut = maxY - Math.max(1, (int) Math.round((maxY - minY) * 0.35));
+            double bSumX = 0.0, bSumY = 0.0;
+            int bCnt = 0;
+            for (int idx : pixels) {
+                int cy = idx / dsW;
+                if (cy >= baseYCut) {
+                    bSumX += (idx % dsW);
+                    bSumY += cy;
+                    bCnt++;
+                }
+            }
+            if (bCnt > 0) {
+                double targetBx = bSumX / bCnt;
+                double targetBy = bSumY / bCnt;
+                double bestD2 = Double.POSITIVE_INFINITY;
+                int bestIdx = -1;
+                for (int idx : pixels) {
+                    int cy = idx / dsW;
+                    if (cy >= baseYCut) {
+                        double dx = (idx % dsW) - targetBx;
+                        double dy = cy - targetBy;
+                        double d2 = dx * dx + dy * dy;
+                        if (d2 < bestD2) {
+                            bestD2 = d2;
+                            bestIdx = idx;
+                        }
+                    }
+                }
+                if (bestIdx >= 0) {
+                    grabX = (bestIdx % dsW) * ds;
+                    grabY = (bestIdx / dsW) * ds;
+                }
+            }
+        }
+
+        double[] uv = profile.screenToIsland(grabX, grabY);
         if (!profile.isValidSpot(uv[0], uv[1], 0.015, 0.005)) return;
         String colFam = classifyRgbFamily(sumR / cnt, sumG / cnt, sumB / cnt);
         double normArea = cnt * (ds / 4.0) * (ds / 4.0);
         double estRad = Math.max(0.055, Math.min(0.105, 0.048 + Math.sqrt(Math.max(1.0, normArea)) * 0.0045));
-        out.add(new DetectedIslandItem(meanX, meanY, uv[0], uv[1], colFam, estRad, cnt * ds * ds));
+        out.add(new DetectedIslandItem(meanX, meanY, grabX, grabY, uv[0], uv[1], colFam, estRad, cnt * ds * ds));
+    }
+
+    public static int[] estimateIslandTurfRgbDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile) {
+        int x1 = Math.max(0, (int) ((profile.cx - profile.sx * 1.35) / ds));
+        int x2 = Math.min(dsW, (int) ((profile.cx + profile.sx * 1.35) / ds));
+        int y1 = Math.max(0, (int) ((profile.cy - profile.sy * 1.35) / ds));
+        int y2 = Math.min(dsH, (int) (Math.min(profile.bottomDrawerY - 12.0, profile.cy + profile.sy * 1.35) / ds));
+        if (x2 <= x1 + 4 || y2 <= y1 + 4) return null;
+
+        int maxS = Math.max(32, (x2 - x1) * (y2 - y1) / 2 + 32);
+        int[] rAll = new int[maxS], gAll = new int[maxS], bAll = new int[maxS];
+        int allCnt = 0;
+        int[] hist = new int[512];
+        int[] sr = new int[maxS], sg = new int[maxS], sb = new int[maxS], sBin = new int[maxS];
+        int sCnt = 0;
+
+        for (int dy = y1 + 1; dy < y2 - 1; dy++) {
+            double sy = dy * ds;
+            int row = dy * dsW;
+            for (int dx = x1 + 1; dx < x2 - 1; dx++) {
+                if (((dx + dy) & 1) != 0) continue;
+                double sx = dx * ds;
+                double[] uv = profile.screenToIsland(sx, sy);
+                if (!profile.isValidSpot(uv[0], uv[1], 0.026, 0.012)) continue;
+                if (profile.superellipseNorm(uv[0], uv[1]) > profile.islandRadius * 0.86) continue;
+                int idx = row + dx;
+                int c = dsArgb[idx];
+                int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                if (isYellowGridPixel(r, g, b)) continue;
+                if (allCnt < maxS) {
+                    rAll[allCnt] = r;
+                    gAll[allCnt] = g;
+                    bAll[allCnt] = b;
+                    allCnt++;
+                }
+                int cL = dsArgb[idx - 1], cR = dsArgb[idx + 1];
+                int cU = dsArgb[idx - dsW], cD = dsArgb[idx + dsW];
+                int grad = Math.abs(((cR >> 16) & 0xFF) - ((cL >> 16) & 0xFF))
+                        + Math.abs(((cR >> 8) & 0xFF) - ((cL >> 8) & 0xFF))
+                        + Math.abs((cR & 0xFF) - (cL & 0xFF))
+                        + Math.abs(((cD >> 16) & 0xFF) - ((cU >> 16) & 0xFF))
+                        + Math.abs(((cD >> 8) & 0xFF) - ((cU >> 8) & 0xFF))
+                        + Math.abs((cD & 0xFF) - (cU & 0xFF));
+                if (grad < 48 && sCnt < maxS) {
+                    int bin = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+                    hist[bin]++;
+                    sr[sCnt] = r;
+                    sg[sCnt] = g;
+                    sb[sCnt] = b;
+                    sBin[sCnt] = bin;
+                    sCnt++;
+                }
+            }
+        }
+        if (allCnt < 20) return null;
+        if (sCnt >= 24) {
+            int bestBin = 0, bestCount = -1;
+            for (int b = 0; b < 512; b++) {
+                if (hist[b] > bestCount) {
+                    bestCount = hist[b];
+                    bestBin = b;
+                }
+            }
+            int brBest = (bestBin >> 6) & 7, bgBest = (bestBin >> 3) & 7, bbBest = bestBin & 7;
+            int[] mr = new int[sCnt], mg = new int[sCnt], mb = new int[sCnt];
+            int mCnt = 0;
+            for (int i = 0; i < sCnt; i++) {
+                int bn = sBin[i];
+                int br = (bn >> 6) & 7, bg = (bn >> 3) & 7, bb = bn & 7;
+                if (Math.abs(br - brBest) <= 1 && Math.abs(bg - bgBest) <= 1 && Math.abs(bb - bbBest) <= 1) {
+                    mr[mCnt] = sr[i];
+                    mg[mCnt] = sg[i];
+                    mb[mCnt] = sb[i];
+                    mCnt++;
+                }
+            }
+            if (mCnt >= 20) {
+                Arrays.sort(mr, 0, mCnt);
+                Arrays.sort(mg, 0, mCnt);
+                Arrays.sort(mb, 0, mCnt);
+                return new int[] { mr[mCnt / 2], mg[mCnt / 2], mb[mCnt / 2] };
+            }
+        }
+        Arrays.sort(rAll, 0, allCnt);
+        Arrays.sort(gAll, 0, allCnt);
+        Arrays.sort(bAll, 0, allCnt);
+        return new int[] { rAll[allCnt / 2], gAll[allCnt / 2], bAll[allCnt / 2] };
+    }
+
+    private static boolean isEmptyTurfPatchDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int[] turfRgb,
+            double cxPx, double cyPx, List<double[]> recentlyPlacedScreen, double minSepPx,
+            double safeLeftX, double safeRightX, double safeTopY, double safeBottomY) {
+        if (cxPx < safeLeftX || cxPx > safeRightX || cyPx < safeTopY || cyPx > safeBottomY) return false;
+        double[] uv = profile.screenToIsland(cxPx, cyPx);
+        if (!profile.isValidSpot(uv[0], uv[1], 0.026, 0.008)) return false;
+        if (recentlyPlacedScreen != null) {
+            for (double[] pt : recentlyPlacedScreen) {
+                if (Math.hypot(cxPx - pt[0], cyPx - pt[1]) < minSepPx) return false;
+            }
+        }
+        if (turfRgb == null || dsArgb == null) return true;
+        int cx = (int) Math.round(cxPx / ds);
+        int cy = (int) Math.round(cyPx / ds);
+        int rad = Math.max(3, (int) Math.round(7.0 * (2.0 / ds)));
+        int x1 = Math.max(0, cx - rad);
+        int x2 = Math.min(dsW - 1, cx + rad);
+        int y1 = Math.max(0, cy - rad);
+        int y2 = Math.min(dsH - 1, cy + rad);
+        int gr = turfRgb[0], gg = turfRgb[1], gb = turfRgb[2];
+        int turfOk = 0, total = 0;
+        for (int dy = y1; dy <= y2; dy++) {
+            int row = dy * dsW;
+            for (int dx = x1; dx <= x2; dx++) {
+                int c = dsArgb[row + dx];
+                int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                double d = Math.sqrt((r - gr) * (r - gr) + (g - gg) * (g - gg) + (b - gb) * (b - gb));
+                if (d <= 40.0 || isYellowGridPixel(r, g, b)) turfOk++;
+                total++;
+            }
+        }
+        return total > 0 && ((double) turfOk / total) >= 0.72;
+    }
+
+    public static double[] findNearestEmptyTurfSpotDownsampled(
+            int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int[] turfRgb,
+            double targetX, double targetY, List<double[]> recentlyPlacedScreen, double minSepPx,
+            double safeLeftX, double safeRightX, double safeTopY, double safeBottomY) {
+        double clampedX = Math.max(safeLeftX, Math.min(safeRightX, targetX));
+        double clampedY = Math.max(safeTopY, Math.min(safeBottomY, targetY));
+        if (isEmptyTurfPatchDownsampled(dsArgb, dsW, dsH, ds, profile, turfRgb, clampedX, clampedY,
+                recentlyPlacedScreen, minSepPx, safeLeftX, safeRightX, safeTopY, safeBottomY)) {
+            return new double[] { clampedX, clampedY };
+        }
+        double[] radii = new double[] { 28.0, 52.0, 76.0, 102.0, 128.0 };
+        for (double rad : radii) {
+            for (int k = 0; k < 12; k++) {
+                double ang = (2.0 * Math.PI * k) / 12.0;
+                double cx = clampedX + rad * Math.cos(ang);
+                double cy = clampedY + rad * Math.sin(ang);
+                if (isEmptyTurfPatchDownsampled(dsArgb, dsW, dsH, ds, profile, turfRgb, cx, cy,
+                        recentlyPlacedScreen, minSepPx, safeLeftX, safeRightX, safeTopY, safeBottomY)) {
+                    return new double[] { cx, cy };
+                }
+            }
+        }
+        return new double[] { clampedX, clampedY };
     }
 
     public static VisionScanResult scanDownsampledArgb(

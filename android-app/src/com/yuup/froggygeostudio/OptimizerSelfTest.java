@@ -513,6 +513,96 @@ public final class OptimizerSelfTest {
                 + denseScan.islandItems.size() + "/" + painted + " full-screen vision items detected!)");
     }
 
+    private static void testLoadedIslandClosedDrawerBaseGrabAndEmptyTurf() {
+        int w = 672, h = 1496;
+        int ds = 2;
+        int dsW = w / ds, dsH = h / ds;
+        FroggyCore.IslandProfile base = FroggyCore.buildDeviceProfile(w, h);
+        // Full-screen loaded island extending down into y = 0.88 * H with NO drawer open!
+        FroggyCore.IslandProfile tallClosedIsland = base.withBounds(w * 0.5, 760.0, 224.0, 395.0);
+
+        int[] closedLoadedFrame = new int[w * h];
+        Arrays.fill(closedLoadedFrame, 0xFF3E7FA5); // Ocean background
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                double[] uv = tallClosedIsland.screenToIsland(x, y);
+                if (tallClosedIsland.superellipseNorm(uv[0], uv[1]) <= tallClosedIsland.islandRadius) {
+                    closedLoadedFrame[y * w + x] = 0xFF5FA658; // Green turf
+                }
+            }
+        }
+        int[] pal = new int[] { 0xFFFFD54F, 0xFFF48FB1, 0xFF29B6F6, 0xFF8E24AA, 0xFFFFF8E1 };
+        int itemsPainted = 0;
+        for (int gi = -6; gi <= 6 && itemsPainted < 80; gi++) {
+            for (int gj = -6; gj <= 6 && itemsPainted < 80; gj++) {
+                double u = gi * 0.13, v = gj * 0.13;
+                if (!tallClosedIsland.isValidSpot(u, v, 0.04, 0.01)) continue;
+                double[] xy = tallClosedIsland.islandToScreen(u, v);
+                if (xy[1] < h * 0.16 || xy[1] > h * 0.88) continue;
+                drawDisc(closedLoadedFrame, w, h, xy[0], xy[1], 10.0, pal[(gi * 5 + gj + 99) % pal.length]);
+                itemsPainted++;
+            }
+        }
+        // Draw bottom-left edit/inventory box button sitting over bottom-left ocean corner
+        double btnX = w * 0.105, btnY = h * 0.895;
+        drawDisc(closedLoadedFrame, w, h, btnX, btnY, 22.0, 0xFFF5EFE6);
+
+        int[] closedDs = FroggyCore.downsampleArgb(closedLoadedFrame, w, h, ds);
+        assertTrue(!FroggyCore.isInventoryDrawerOpenDownsampled(closedDs, dsW, dsH, ds, base),
+                "Loaded green island extending to y=0.88*H with drawer CLOSED must NOT false-positive as open drawer!");
+
+        double[] btnHit = FroggyCore.findBottomLeftEditButtonDownsampled(closedDs, dsW, dsH, ds, base);
+        assertTrue(btnHit != null, "Expected visual bottom-left edit button detection");
+        assertTrue(Math.hypot(btnHit[0] - btnX, btnHit[1] - btnY) < 10.0,
+                "Bottom-left edit button centroid drifted: (" + btnHit[0] + "," + btnHit[1] + ")");
+
+        // Now paint full-width open inventory drawer -> must return TRUE
+        int[] openDrawerFrame = Arrays.copyOf(closedLoadedFrame, closedLoadedFrame.length);
+        drawRect(openDrawerFrame, w, h, 0, (int) base.bottomDrawerY, w, h, 0xFFF2ECE0);
+        int[] openDs = FroggyCore.downsampleArgb(openDrawerFrame, w, h, ds);
+        assertTrue(FroggyCore.isInventoryDrawerOpenDownsampled(openDs, dsW, dsH, ds, base),
+                "Expected full-width open drawer to be detected as OPEN");
+
+        // Test tall 2.5D sprite base-foot grab + visibly-empty turf target snapping
+        int[] tallFrame = new int[w * h];
+        Arrays.fill(tallFrame, 0xFF3E7FA5);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                double[] uv = base.screenToIsland(x, y);
+                if (base.superellipseNorm(uv[0], uv[1]) <= base.islandRadius) {
+                    tallFrame[y * w + x] = 0xFF5FA658;
+                }
+            }
+        }
+        // Tall 24x84px purple tree/statue standing on base around (360, 720) -> canopy rises to y=636!
+        int treeX = 360, treeTopY = 636, treeBotY = 720;
+        drawRect(tallFrame, w, h, treeX - 12, treeTopY, treeX + 12, treeBotY, 0xFF8E24AA);
+        int[] tallDs = FroggyCore.downsampleArgb(tallFrame, w, h, ds);
+        List<FroggyCore.DetectedIslandItem> tallBlobs =
+                FroggyCore.detectPlacedIslandBlobsDownsampled(tallDs, dsW, dsH, ds, base, 50);
+        assertTrue(tallBlobs.size() == 1, "Expected tall 24x84 sprite kept as 1 whole item, got " + tallBlobs.size());
+        FroggyCore.DetectedIslandItem tall = tallBlobs.get(0);
+        assertTrue(tall.grabY > tall.screenY + 8.0,
+                "Expected tall sprite grabY (" + tall.grabY + ") below mid-canopy screenY (" + tall.screenY + ")");
+
+        // Test visibly-empty turf snapper: aiming directly on the occupied purple sprite must snap onto nearby empty turf!
+        int[] turfRgb = FroggyCore.estimateIslandTurfRgbDownsampled(tallDs, dsW, dsH, ds, base);
+        assertTrue(turfRgb != null, "Expected valid modal turf RGB estimate");
+        double[] snapped = FroggyCore.findNearestEmptyTurfSpotDownsampled(
+                tallDs, dsW, dsH, ds, base, turfRgb,
+                treeX, (treeTopY + treeBotY) * 0.5, java.util.Collections.emptyList(), 30.0,
+                60.0, w - 60.0, base.topHeaderY + 20.0, base.bottomDrawerY - 30.0);
+        double snapDist = Math.hypot(snapped[0] - treeX, snapped[1] - (treeTopY + treeBotY) * 0.5);
+        assertTrue(snapDist >= 20.0, "Expected empty-turf snapper to move drop off occupied sprite, dist=" + snapDist);
+        int snappedC = tallFrame[(int) Math.round(snapped[1]) * w + (int) Math.round(snapped[0])];
+        assertTrue(snappedC == 0xFF5FA658,
+                "Expected snapped drop pixel to land on empty green turf, got 0x" + Integer.toHexString(snappedC));
+
+        passed++;
+        System.out.println("[PASS] testLoadedIslandClosedDrawerBaseGrabAndEmptyTurf (closed-island=false, edit-btn hit, tall grabY="
+                + String.format("%.0f>%.0f", tall.grabY, tall.screenY) + ", empty-turf snap=" + String.format("%.0fpx", snapDist) + ")");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -522,6 +612,7 @@ public final class OptimizerSelfTest {
         testYellowGridDoesNotMergeIslandItems();
         testDrawerOpenAndRegionDiff();
         testHighDensity140ItemsAllPatternsAndVision();
+        testLoadedIslandClosedDrawerBaseGrabAndEmptyTurf();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

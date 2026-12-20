@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero-sudo portable build & sign pipeline for Froggy Geo Studio Android APK (v2.2.0)
+# Zero-sudo portable build & sign pipeline for Froggy Geo Studio Android APK (v2.3.0)
 # - Caches portable Eclipse Temurin OpenJDK 17 & Android SDK 34 under ~/.cache/froggy-android-sdk
 # - Runs pure-JVM OptimizerSelfTest before packaging
 # - Builds with aapt2 + javac + d8 (min-api 30) + zipalign (-P 16 for Pixel 16KB pages) + apksigner
@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VERSION="${FROGGY_VERSION:-2.2.0}"
+VERSION="${FROGGY_VERSION:-2.3.0}"
 
 SDK_ROOT="${HOME}/.cache/froggy-android-sdk"
 JDK_DIR="${SDK_ROOT}/jdk17"
@@ -101,7 +101,7 @@ echo "=== [4/6] Compiling Android Resources & Java -> DEX (min-api 30) ==="
     --java "${BUILD_DIR}/gen" \
     --min-sdk-version 30 \
     --target-sdk-version 34 \
-    --version-code 20200 \
+    --version-code 20300 \
     --version-name "${VERSION}" \
     "${BUILD_DIR}/res-flat/resources.zip"
 

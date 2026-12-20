@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 
@@ -1359,7 +1359,7 @@ def compute_density_scale(items: Sequence[CatalogItem]) -> float:
     raw_area = sum(math.pi * (it.footprint_radius + 0.012) ** 2 for it in items)
     if raw_area <= 1.38:
         return 1.0
-    return max(0.26, min(1.0, math.sqrt(1.38 / raw_area)))
+    return max(0.50, min(1.0, math.sqrt(1.38 / raw_area)))
 
 
 def generate_pattern_slots(
@@ -2021,7 +2021,7 @@ def optimize_layout(
         if density_scale < 0.999:
             scaled_item = dataclasses.replace(
                 pi.item,
-                footprint_radius=round(max(0.018, pi.item.footprint_radius * density_scale), 4),
+                footprint_radius=round(max(0.028, pi.item.footprint_radius * density_scale), 4),
             )
             working_placed.append(dataclasses.replace(pi, item=scaled_item))
         else:
