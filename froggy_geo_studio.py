@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "2.4.2"
+__version__ = "2.5.0"
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 
@@ -3717,7 +3717,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_auto = sub.add_parser("autopilot", help="Auto-open Froggy's World, scan owned items, and place geometric patterns live via ADB.")
     p_auto.add_argument("--pattern", default="concentric", choices=list(PATTERN_INFO.keys()))
-    p_auto.add_argument("--mode", default="auto", choices=["auto", "drawer", "island"], help="auto=island+drawer, drawer=pull owned from bag, island=rearrange placed items.")
+    p_auto.add_argument("--mode", default="sweep", choices=["sweep", "auto", "harvest", "drawer", "island"], help="sweep=harvest currency/sparkles + collect to inventory & redeploy, auto=island+drawer, harvest=currency/sparkles only, drawer=bag only, island=in-place only.")
     p_auto.add_argument("--count", type=int, default=None, help="Target number of owned items to arrange (defaults to detected count).")
     p_auto.add_argument("--items", default=None, help="Optional owned item hint shorthand (e.g. 'Lamp Post:6,Moonflower:10').")
     p_auto.add_argument("--symmetry", type=int, default=6)

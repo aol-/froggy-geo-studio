@@ -2282,6 +2282,434 @@ public final class FroggyCore {
         }
     }
 
+    public static final class DetectedHarvestTarget {
+        public final double screenX;
+        public final double screenY;
+        public final double u;
+        public final double v;
+        public final String kind; // "sparkle", "sun", "moon", "waterdrop", "snowflake"
+        public final double confidence;
+        public final int pixelArea;
+
+        public DetectedHarvestTarget(
+                double screenX, double screenY, double u, double v,
+                String kind, double confidence, int pixelArea) {
+            this.screenX = screenX;
+            this.screenY = screenY;
+            this.u = u;
+            this.v = v;
+            this.kind = kind;
+            this.confidence = confidence;
+            this.pixelArea = pixelArea;
+        }
+    }
+
+    public static String classifyCurrencyTokenRgb(double r, double g, double b, double turfLuma) {
+        double luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        double mx = Math.max(r, Math.max(g, b));
+        double mn = Math.min(r, Math.min(g, b));
+        if (r >= 215.0 && g >= 150.0 && b <= 115.0 && (r - b) >= 108.0 && r >= g - 8.0) {
+            return "sun";
+        }
+        if (b >= 188.0 && g >= 118.0 && r <= 118.0 && (b - r) >= 85.0 && b >= g - 8.0) {
+            return "waterdrop";
+        }
+        if (r >= 208.0 && g >= 220.0 && b >= 232.0 && (mx - mn) <= 38.0 && luma >= Math.max(210.0, turfLuma + 28.0)) {
+            return "snowflake";
+        }
+        if (r >= 205.0 && g >= 192.0 && b >= 122.0 && b <= 226.0
+                && Math.abs(r - g) <= 32.0 && (r - b) >= 18.0
+                && luma >= Math.max(185.0, turfLuma + 42.0)) {
+            return "moon";
+        }
+        return null;
+    }
+
+    public static List<DetectedHarvestTarget> detectCurrencyAndSparklesDownsampled(
+            int[] frameA, int[] frameB, int dsW, int dsH, int ds, IslandProfile profile, int maxTargets) {
+        if (frameA == null || frameA.length < dsW * dsH || maxTargets <= 0) return Collections.emptyList();
+        boolean hasB = (frameB != null && frameB.length == frameA.length);
+        int[] turf = estimateIslandTurfRgbDownsampled(frameA, dsW, dsH, ds, profile);
+        int tr = turf != null ? turf[0] : 80;
+        int tg = turf != null ? turf[1] : 150;
+        int tb = turf != null ? turf[2] : 84;
+        int turfArgb = (tr << 16) | (tg << 8) | tb;
+        double turfLuma = 0.299 * tr + 0.587 * tg + 0.114 * tb;
+
+        int x1 = Math.max(1, (int) ((profile.width * 0.06) / ds));
+        int x2 = Math.min(dsW - 1, (int) ((profile.width * 0.94) / ds));
+        int y1 = Math.max(1, (int) ((profile.topHeaderY + 20.0) / ds));
+        int y2 = Math.min(dsH - 1, (int) (Math.min(profile.bottomDrawerY - 12.0, profile.height * 0.86) / ds));
+        if (x2 <= x1 + 4 || y2 <= y1 + 4) return Collections.emptyList();
+
+        boolean[] candMask = new boolean[dsW * dsH];
+        boolean[] twinkleMask = new boolean[dsW * dsH];
+        List<Integer> pts = new ArrayList<>();
+
+        for (int dy = y1; dy < y2; dy++) {
+            double sy = dy * ds;
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx++) {
+                double sx = dx * ds;
+                double[] uv = profile.screenToIsland(sx, sy);
+                if (profile.superellipseNorm(uv[0], uv[1]) > profile.islandRadius * 0.98) continue;
+                // Strictly keep clear of Stash (so tapping never opens merchant popup) & Mushroom House core
+                if (profile.stashClearance(uv[0], uv[1], 0.02) < 0.0) continue;
+                if (profile.houseClearance(uv[0], uv[1], -0.05) < 0.0) continue;
+
+                int idx = row + dx;
+                int cA = frameA[idx];
+                int rA = (cA >> 16) & 0xFF, gA = (cA >> 8) & 0xFF, bA = cA & 0xFF;
+                double lumaA = 0.299 * rA + 0.587 * gA + 0.114 * bA;
+                double dTurfA = Math.sqrt(rgbDistSq(cA, turfArgb));
+                String tokA = classifyCurrencyTokenRgb(rA, gA, bA, turfLuma);
+
+                if (hasB) {
+                    int cB = frameB[idx];
+                    int rB = (cB >> 16) & 0xFF, gB = (cB >> 8) & 0xFF, bB = cB & 0xFF;
+                    double lumaB = 0.299 * rB + 0.587 * gB + 0.114 * bB;
+                    double tempDiff = Math.sqrt(rgbDistSq(cA, cB));
+                    double maxLuma = Math.max(lumaA, lumaB);
+                    int maxCh = Math.max(Math.max(rA, Math.max(gA, bA)), Math.max(rB, Math.max(gB, bB)));
+                    boolean isTwinkle = tempDiff >= 20.0 && maxLuma >= Math.max(150.0, turfLuma + 30.0) && maxCh >= 180;
+                    String tokB = classifyCurrencyTokenRgb(rB, gB, bB, turfLuma);
+                    boolean isTok = (tokA != null && dTurfA >= 40.0)
+                            || (tokB != null && Math.sqrt(rgbDistSq(cB, turfArgb)) >= 40.0);
+                    if (isTwinkle) twinkleMask[idx] = true;
+                    if (isTwinkle || isTok) {
+                        candMask[idx] = true;
+                        pts.add(idx);
+                    }
+                } else if (tokA != null && dTurfA >= 42.0) {
+                    candMask[idx] = true;
+                    pts.add(idx);
+                }
+            }
+        }
+        if (pts.isEmpty()) return Collections.emptyList();
+
+        boolean[] visited = new boolean[dsW * dsH];
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        int dsArea = ds * ds;
+        double maxArea = Math.pow(profile.width * 0.075, 2);
+        double maxSpanW = profile.width * 0.078;
+        double maxSpanH = profile.width * 0.082;
+        int[][] dirs8 = new int[][] {
+                { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+                { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+        };
+
+        List<DetectedHarvestTarget> rawHits = new ArrayList<>();
+        for (int seed : pts) {
+            if (visited[seed]) continue;
+            visited[seed] = true;
+            q.clear();
+            q.add(seed);
+            int cnt = 0;
+            int twinkleCnt = 0;
+            int bothTokenCnt = 0;
+            double sumX = 0.0, sumY = 0.0;
+            double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+            double maxTemp = 0.0, sumTemp = 0.0, maxLuma = 0.0;
+            int minX = dsW, maxX = 0, minY = dsH, maxY = 0;
+            Map<String, Integer> tokVotes = new HashMap<>();
+
+            while (!q.isEmpty()) {
+                int cur = q.poll();
+                int cx = cur % dsW;
+                int cy = cur / dsW;
+                cnt++;
+                sumX += cx;
+                sumY += cy;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
+
+                int cA = frameA[cur];
+                int cUse = cA;
+                int rA = (cA >> 16) & 0xFF, gA = (cA >> 8) & 0xFF, bA = cA & 0xFF;
+                double lA = 0.299 * rA + 0.587 * gA + 0.114 * bA;
+                if (lA > maxLuma) maxLuma = lA;
+                boolean tokInA = classifyCurrencyTokenRgb(rA, gA, bA, turfLuma) != null;
+                if (hasB) {
+                    int cB = frameB[cur];
+                    int rB = (cB >> 16) & 0xFF, gB = (cB >> 8) & 0xFF, bB = cB & 0xFF;
+                    double lB = 0.299 * rB + 0.587 * gB + 0.114 * bB;
+                    if (lB > maxLuma) maxLuma = lB;
+                    if (lB > lA) cUse = cB;
+                    if (tokInA && classifyCurrencyTokenRgb(rB, gB, bB, turfLuma) != null) {
+                        bothTokenCnt++;
+                    }
+                    double td = Math.sqrt(rgbDistSq(cA, cB));
+                    if (td > maxTemp) maxTemp = td;
+                    sumTemp += td;
+                    if (twinkleMask[cur]) twinkleCnt++;
+                } else if (tokInA) {
+                    bothTokenCnt++;
+                }
+                int ru = (cUse >> 16) & 0xFF, gu = (cUse >> 8) & 0xFF, bu = cUse & 0xFF;
+                sumR += ru;
+                sumG += gu;
+                sumB += bu;
+                String tk = classifyCurrencyTokenRgb(ru, gu, bu, turfLuma);
+                if (tk != null) {
+                    tokVotes.put(tk, tokVotes.getOrDefault(tk, 0) + 1);
+                }
+
+                for (int[] d8 : dirs8) {
+                    int nx = cx + d8[0], ny = cy + d8[1];
+                    if (nx < x1 || nx >= x2 || ny < y1 || ny >= y2) continue;
+                    int nIdx = ny * dsW + nx;
+                    if (candMask[nIdx] && !visited[nIdx]) {
+                        visited[nIdx] = true;
+                        q.add(nIdx);
+                    }
+                }
+            }
+
+            int origArea = cnt * dsArea;
+            double spanW = (maxX - minX + 1) * ds;
+            double spanH = (maxY - minY + 1) * ds;
+            if (origArea < 36 || origArea > maxArea) continue;
+            if (spanW > maxSpanW || spanH > maxSpanH) continue;
+            double aspect = spanW / Math.max(1.0, spanH);
+            if (aspect < 0.38 || aspect > 2.50) continue;
+
+            double meanR = sumR / cnt, meanG = sumG / cnt, meanB = sumB / cnt;
+            double meanTemp = hasB ? (sumTemp / cnt) : 0.0;
+            double fillRatio = origArea / Math.max(1.0, spanW * spanH);
+
+            // Compute local exterior ring contrast (3 ds-px outside bounding box)
+            double ringDiffSum = 0.0;
+            int ringCnt = 0;
+            int rx1 = Math.max(x1, minX - 3), rx2 = Math.min(x2 - 1, maxX + 3);
+            int ry1 = Math.max(y1, minY - 3), ry2 = Math.min(y2 - 1, maxY + 3);
+            int meanArgb = (((int) meanR) << 16) | (((int) meanG) << 8) | ((int) meanB);
+            for (int rx = rx1; rx <= rx2; rx += 2) {
+                ringDiffSum += Math.sqrt(rgbDistSq(frameA[ry1 * dsW + rx], meanArgb));
+                ringDiffSum += Math.sqrt(rgbDistSq(frameA[ry2 * dsW + rx], meanArgb));
+                ringCnt += 2;
+            }
+            for (int ry = ry1; ry <= ry2; ry += 2) {
+                ringDiffSum += Math.sqrt(rgbDistSq(frameA[ry * dsW + rx1], meanArgb));
+                ringDiffSum += Math.sqrt(rgbDistSq(frameA[ry * dsW + rx2], meanArgb));
+                ringCnt += 2;
+            }
+            double ringContrast = ringCnt > 0 ? ringDiffSum / ringCnt : 0.0;
+
+            String tokKind = null;
+            int bestVotes = 0;
+            for (Map.Entry<String, Integer> e : tokVotes.entrySet()) {
+                if (e.getValue() > bestVotes) {
+                    bestVotes = e.getValue();
+                    tokKind = e.getKey();
+                }
+            }
+            if (bestVotes < Math.max(2, cnt / 3)) {
+                tokKind = classifyCurrencyTokenRgb(meanR, meanG, meanB, turfLuma);
+            }
+
+            if (hasB) {
+                boolean animated = twinkleCnt >= 3 || maxTemp >= 20.0 || meanTemp >= 8.0;
+                boolean brightBadge = tokKind != null && maxLuma >= 235.0 && fillRatio >= 0.42 && ringContrast >= 44.0;
+                if (!animated && !brightBadge) continue;
+            } else {
+                if (tokKind == null || ringContrast < 42.0) continue;
+            }
+
+            double bothTokenFrac = (double) bothTokenCnt / cnt;
+            String finalKind;
+            if (tokKind != null && bothTokenFrac >= 0.35 && fillRatio >= 0.34) {
+                finalKind = tokKind;
+            } else if (hasB && (twinkleCnt >= 3 || maxTemp >= 22.0)) {
+                finalKind = "sparkle";
+            } else {
+                finalKind = tokKind != null ? tokKind : "sparkle";
+            }
+
+            double cxPx = (sumX / cnt) * ds;
+            double cyPx = (sumY / cnt) * ds;
+            double[] uv = profile.screenToIsland(cxPx, cyPx);
+            double conf = Math.min(1.0, (ringContrast / 110.0) * 0.5 + (hasB ? Math.min(0.5, maxTemp / 60.0) : 0.35));
+            rawHits.add(new DetectedHarvestTarget(cxPx, cyPx, uv[0], uv[1], finalKind, conf, origArea));
+        }
+
+        // Prioritize magic sparkles first (since tapping them spawns currency icons), then high-confidence tokens
+        rawHits.sort((a, b) -> {
+            int pa = "sparkle".equals(a.kind) ? 0 : 1;
+            int pb = "sparkle".equals(b.kind) ? 0 : 1;
+            if (pa != pb) return Integer.compare(pa, pb);
+            return Double.compare(b.confidence, a.confidence);
+        });
+
+        List<DetectedHarvestTarget> kept = new ArrayList<>();
+        double minSepPx = Math.max(28.0, profile.width * 0.036);
+        for (DetectedHarvestTarget h : rawHits) {
+            boolean dup = false;
+            for (DetectedHarvestTarget ex : kept) {
+                if (Math.hypot(h.screenX - ex.screenX, h.screenY - ex.screenY) < minSepPx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                kept.add(h);
+                if (kept.size() >= maxTargets) break;
+            }
+        }
+        return kept;
+    }
+
+    public static List<DetectedHarvestTarget> detectSpawnedCurrencyDownsampled(
+            int[] preTapDs, int[] postTapDs, int dsW, int dsH, int ds, IslandProfile profile, int maxTargets) {
+        if (preTapDs == null || postTapDs == null || preTapDs.length != postTapDs.length || maxTargets <= 0) {
+            return Collections.emptyList();
+        }
+        int[] turf = estimateIslandTurfRgbDownsampled(postTapDs, dsW, dsH, ds, profile);
+        int tr = turf != null ? turf[0] : 80;
+        int tg = turf != null ? turf[1] : 150;
+        int tb = turf != null ? turf[2] : 84;
+        int turfArgb = (tr << 16) | (tg << 8) | tb;
+        double turfLuma = 0.299 * tr + 0.587 * tg + 0.114 * tb;
+
+        int x1 = Math.max(1, (int) ((profile.width * 0.06) / ds));
+        int x2 = Math.min(dsW - 1, (int) ((profile.width * 0.94) / ds));
+        int y1 = Math.max(1, (int) ((profile.topHeaderY + 20.0) / ds));
+        int y2 = Math.min(dsH - 1, (int) (Math.min(profile.bottomDrawerY - 12.0, profile.height * 0.86) / ds));
+        if (x2 <= x1 + 4 || y2 <= y1 + 4) return Collections.emptyList();
+
+        boolean[] mask = new boolean[dsW * dsH];
+        List<Integer> pts = new ArrayList<>();
+        for (int dy = y1; dy < y2; dy++) {
+            double sy = dy * ds;
+            int row = dy * dsW;
+            for (int dx = x1; dx < x2; dx++) {
+                double sx = dx * ds;
+                double[] uv = profile.screenToIsland(sx, sy);
+                if (profile.superellipseNorm(uv[0], uv[1]) > profile.islandRadius * 0.98) continue;
+                if (profile.stashClearance(uv[0], uv[1], 0.02) < 0.0) continue;
+                int idx = row + dx;
+                int cPost = postTapDs[idx];
+                if (rgbDistSq(preTapDs[idx], cPost) >= 30 * 30 && rgbDistSq(cPost, turfArgb) >= 38 * 38) {
+                    mask[idx] = true;
+                    pts.add(idx);
+                }
+            }
+        }
+        if (pts.isEmpty()) return Collections.emptyList();
+
+        boolean[] visited = new boolean[dsW * dsH];
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        int dsArea = ds * ds;
+        double maxArea = Math.pow(profile.width * 0.082, 2);
+        double maxSpan = profile.width * 0.085;
+        int[][] dirs8 = new int[][] {
+                { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+                { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+        };
+
+        List<DetectedHarvestTarget> hits = new ArrayList<>();
+        for (int seed : pts) {
+            if (visited[seed]) continue;
+            visited[seed] = true;
+            q.clear();
+            q.add(seed);
+            int cnt = 0;
+            double sumX = 0.0, sumY = 0.0, sumR = 0.0, sumG = 0.0, sumB = 0.0;
+            int minX = dsW, maxX = 0, minY = dsH, maxY = 0;
+            Map<String, Integer> tokVotes = new HashMap<>();
+
+            while (!q.isEmpty()) {
+                int cur = q.poll();
+                int cx = cur % dsW;
+                int cy = cur / dsW;
+                cnt++;
+                sumX += cx;
+                sumY += cy;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
+                int c = postTapDs[cur];
+                int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                sumR += r;
+                sumG += g;
+                sumB += b;
+                String tk = classifyCurrencyTokenRgb(r, g, b, turfLuma);
+                if (tk != null) tokVotes.put(tk, tokVotes.getOrDefault(tk, 0) + 1);
+
+                for (int[] d8 : dirs8) {
+                    int nx = cx + d8[0], ny = cy + d8[1];
+                    if (nx < x1 || nx >= x2 || ny < y1 || ny >= y2) continue;
+                    int nIdx = ny * dsW + nx;
+                    if (mask[nIdx] && !visited[nIdx]) {
+                        visited[nIdx] = true;
+                        q.add(nIdx);
+                    }
+                }
+            }
+
+            int origArea = cnt * dsArea;
+            double spanW = (maxX - minX + 1) * ds;
+            double spanH = (maxY - minY + 1) * ds;
+            if (origArea < 36 || origArea > maxArea || spanW > maxSpan || spanH > maxSpan) continue;
+            String bestTok = null;
+            int bestVotes = 0;
+            for (Map.Entry<String, Integer> e : tokVotes.entrySet()) {
+                if (e.getValue() > bestVotes) {
+                    bestVotes = e.getValue();
+                    bestTok = e.getKey();
+                }
+            }
+            if (bestTok == null) {
+                bestTok = classifyCurrencyTokenRgb(sumR / cnt, sumG / cnt, sumB / cnt, turfLuma);
+            }
+            String kind = bestTok != null ? bestTok : "sun";
+            double cxPx = (sumX / cnt) * ds;
+            double cyPx = (sumY / cnt) * ds;
+            double[] uv = profile.screenToIsland(cxPx, cyPx);
+            double conf = bestTok != null ? 0.95 : 0.65;
+            hits.add(new DetectedHarvestTarget(cxPx, cyPx, uv[0], uv[1], kind, conf, origArea));
+        }
+
+        hits.sort((a, b) -> Double.compare(b.confidence, a.confidence));
+        List<DetectedHarvestTarget> kept = new ArrayList<>();
+        double minSepPx = Math.max(28.0, profile.width * 0.036);
+        for (DetectedHarvestTarget h : hits) {
+            boolean dup = false;
+            for (DetectedHarvestTarget ex : kept) {
+                if (Math.hypot(h.screenX - ex.screenX, h.screenY - ex.screenY) < minSepPx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                kept.add(h);
+                if (kept.size() >= maxTargets) break;
+            }
+        }
+        return kept;
+    }
+
+    public static List<DetectedIslandItem> orderItemsForInventoryStacking(List<DetectedIslandItem> items) {
+        if (items == null || items.isEmpty()) return Collections.emptyList();
+        Map<String, Integer> freq = new HashMap<>();
+        for (DetectedIslandItem it : items) {
+            freq.put(it.colorFamily, freq.getOrDefault(it.colorFamily, 0) + 1);
+        }
+        List<DetectedIslandItem> ordered = new ArrayList<>(items);
+        ordered.sort((a, b) -> {
+            int fa = freq.getOrDefault(a.colorFamily, 0);
+            int fb = freq.getOrDefault(b.colorFamily, 0);
+            if (fa != fb) return Integer.compare(fb, fa);
+            int cmpCol = a.colorFamily.compareTo(b.colorFamily);
+            if (cmpCol != 0) return cmpCol;
+            return Double.compare(Math.hypot(b.u, b.v), Math.hypot(a.u, a.v));
+        });
+        return ordered;
+    }
+
     public static final class VisionScanResult {
         public final IslandProfile calibratedProfile;
         public final boolean houseCalibrated;
@@ -3197,8 +3625,8 @@ public final class FroggyCore {
             int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int numCols) {
         int drawerTop = (int) profile.bottomDrawerY;
         int drawerH = Math.max(120, profile.height - drawerTop);
-        int y1 = Math.max(0, (int) ((drawerTop + drawerH * 0.08) / ds));
-        int y2 = Math.min(dsH, Math.min((int) ((profile.height * 0.885) / ds), (int) ((drawerTop + drawerH * 0.62) / ds)));
+        int y1 = Math.max(0, (int) ((drawerTop + drawerH * 0.06) / ds));
+        int y2 = Math.min(dsH, Math.min((int) ((profile.height * 0.888) / ds), (int) ((drawerTop + drawerH * 0.82) / ds)));
         int x1 = Math.max(0, (int) ((profile.width * 0.06) / ds));
         int x2 = Math.min(dsW, (int) ((profile.width * 0.94) / ds));
         if (x2 <= x1 + 4 || y2 <= y1 + 4) return Collections.emptyList();
@@ -3322,8 +3750,8 @@ public final class FroggyCore {
             comps.add(new double[] { sx, sy, sr, sg, sb, cnt, minX, maxX, minY, maxY });
         }
 
-        // 4. Agglomeratively merge nearby sprite parts within the same card (<= 68px)
-        double mergeDistPx = Math.max(48.0, profile.width * 0.055);
+        // 4. Agglomeratively merge nearby sprite parts within the same card (keeps multi-row 12-slot rows distinct)
+        double mergeDistPx = Math.max(34.0, Math.min(56.0, profile.width * 0.044));
         boolean mergedAny = true;
         while (mergedAny) {
             mergedAny = false;
@@ -3359,20 +3787,23 @@ public final class FroggyCore {
             }
         }
 
-        // 5. Filter valid icon clusters, deduplicate horizontally, sort left-to-right
+        // 5. Filter valid icon clusters, deduplicate in 2D (supports both 1-row and 12-slot 6x2/4x3 grids),
+        // and sort top-to-bottom row-banded, left-to-right.
         comps.sort((a, b) -> Double.compare(b[5], a[5]));
         List<double[]> kept = new ArrayList<>();
-        double minSepX = Math.max(64.0, profile.width * 0.075);
+        double minSep2D = Math.max(48.0, profile.width * 0.060);
         for (double[] cl : comps) {
             double origArea = cl[5] * dsArea;
             double bwPx = (cl[7] - cl[6] + 1) * ds;
             double bhPx = (cl[9] - cl[8] + 1) * ds;
             if (origArea < 160.0 || bwPx < 14.0 || bhPx < 16.0) continue;
             double cxPx = (cl[0] / cl[5]) * ds;
+            double cyPx = (cl[1] / cl[5]) * ds;
             boolean tooClose = false;
             for (double[] ex : kept) {
                 double exX = (ex[0] / ex[5]) * ds;
-                if (Math.abs(cxPx - exX) < minSepX) {
+                double exY = (ex[1] / ex[5]) * ds;
+                if (Math.hypot(cxPx - exX, cyPx - exY) < minSep2D) {
                     tooClose = true;
                     break;
                 }
@@ -3380,7 +3811,13 @@ public final class FroggyCore {
             if (!tooClose) kept.add(cl);
         }
 
-        kept.sort(Comparator.comparingDouble(cl -> (cl[0] / cl[5]) * ds));
+        final double rowBandH = Math.max(46.0, drawerH * 0.22);
+        kept.sort((a, b) -> {
+            int rowA = (int) Math.round((((a[1] / a[5]) * ds) - drawerTop) / rowBandH);
+            int rowB = (int) Math.round((((b[1] / b[5]) * ds) - drawerTop) / rowBandH);
+            if (rowA != rowB) return Integer.compare(rowA, rowB);
+            return Double.compare((a[0] / a[5]) * ds, (b[0] / b[5]) * ds);
+        });
         List<DetectedDrawerSlot> slots = new ArrayList<>(kept.size());
         for (int idx = 0; idx < kept.size(); idx++) {
             double[] cl = kept.get(idx);
@@ -4084,7 +4521,7 @@ public final class FroggyCore {
         return new int[] { rAll[allCnt / 2], gAll[allCnt / 2], bAll[allCnt / 2] };
     }
 
-    private static boolean isEmptyTurfPatchDownsampled(
+    public static boolean isEmptyTurfPatchDownsampled(
             int[] dsArgb, int dsW, int dsH, int ds, IslandProfile profile, int[] turfRgb,
             double cxPx, double cyPx, List<double[]> recentlyPlacedScreen, double minSepPx,
             double safeLeftX, double safeRightX, double safeTopY, double safeBottomY) {

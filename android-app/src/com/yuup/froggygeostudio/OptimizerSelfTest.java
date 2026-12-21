@@ -810,6 +810,142 @@ public final class OptimizerSelfTest {
                 + String.format("%.0f", openChk.detectedDrawerTopY) + ", camShift=(" + String.format("%.0f,%.0f", estShift[0], estShift[1]) + "))");
     }
 
+    private static void testCurrencySparklesSpawnedTokensAnd12SlotInventorySweep() {
+        int w = 672, h = 1496, ds = 2;
+        int dsW = w / ds, dsH = h / ds;
+        FroggyCore.IslandProfile prof = FroggyCore.buildDeviceProfile(w, h).withBounds(w * 0.5, 660.0, 224.0, 310.0);
+
+        // 1. Build two consecutive Normal-Mode frames (frameA, frameB) with:
+        //    - Static flowers (muted crimson/violet/gold with 0 temporal change -> must NOT be tapped!)
+        //    - A token overlapping Stash (must be ignored to never open Stash's merchant popup!)
+        //    - 2 twinkling magic ground sparkles (flashing bright gold/white between frameA & frameB)
+        //    - All 4 bobbing weather currency tokens: sun, moon, waterdrop, snowflake
+        int[] frameA = new int[w * h];
+        Arrays.fill(frameA, 0xFF3E7FA5);
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            for (int x = 0; x < w; x++) {
+                double[] uv = prof.screenToIsland(x, y);
+                if (prof.superellipseNorm(uv[0], uv[1]) <= prof.islandRadius) {
+                    frameA[row + x] = 0xFF5FA658;
+                }
+            }
+        }
+        // Static placed decorations (identical in A and B, below ultra-bright 235 glow threshold)
+        double[] static1 = prof.islandToScreen(-0.52, 0.28);
+        double[] static2 = prof.islandToScreen(-0.48, -0.35);
+        drawDisc(frameA, w, h, static1[0], static1[1], 14.0, 0xFFD2A832); // muted static yellow flower
+        drawDisc(frameA, w, h, static2[0], static2[1], 14.0, 0xFF8E24AA); // static purple bush
+
+        int[] frameB = Arrays.copyOf(frameA, frameA.length);
+
+        // Token right on Stash (0.62, -0.32) -> MUST be excluded!
+        double[] stashPt = prof.islandToScreen(prof.stash.u, prof.stash.v);
+        drawDisc(frameA, w, h, stashPt[0], stashPt[1], 12.0, 0xFFFFD822);
+        drawDisc(frameB, w, h, stashPt[0], stashPt[1] - 4.0, 12.0, 0xFFFFE533);
+
+        // 2 twinkling magic ground sparkles (starburst / pulsing brightness between A and B)
+        double[] sp1 = prof.islandToScreen(0.18, 0.44);
+        double[] sp2 = prof.islandToScreen(-0.22, 0.50);
+        drawDisc(frameA, w, h, sp1[0], sp1[1], 8.0, 0xFF7CB670);
+        drawLine(frameB, w, h, sp1[0] - 10, sp1[1], sp1[0] + 10, sp1[1], 4, 0xFFFFF4A0);
+        drawLine(frameB, w, h, sp1[0], sp1[1] - 10, sp1[0], sp1[1] + 10, 4, 0xFFFFF4A0);
+        drawLine(frameA, w, h, sp2[0] - 9, sp2[1], sp2[0] + 9, sp2[1], 4, 0xFFFFF090);
+        drawLine(frameA, w, h, sp2[0], sp2[1] - 9, sp2[0], sp2[1] + 9, 4, 0xFFFFF090);
+        drawDisc(frameB, w, h, sp2[0], sp2[1], 8.0, 0xFF6FAF66);
+
+        // All 4 weather currency icons bobbing slightly between A and B:
+        double[] sunPt = prof.islandToScreen(0.42, 0.14);
+        double[] moonPt = prof.islandToScreen(-0.34, 0.18);
+        double[] dropPt = prof.islandToScreen(0.24, -0.42);
+        double[] snowPt = prof.islandToScreen(-0.08, 0.24);
+        drawDisc(frameA, w, h, sunPt[0], sunPt[1], 12.0, 0xFFFFC81E);
+        drawDisc(frameB, w, h, sunPt[0], sunPt[1] - 3.0, 12.0, 0xFFFFD028);
+        drawDisc(frameA, w, h, moonPt[0], moonPt[1], 12.0, 0xFFEEE8A2);
+        drawDisc(frameB, w, h, moonPt[0], moonPt[1] - 3.0, 12.0, 0xFFF4EEAA);
+        drawDisc(frameA, w, h, dropPt[0], dropPt[1], 12.0, 0xFF28A4FF);
+        drawDisc(frameB, w, h, dropPt[0], dropPt[1] - 3.0, 12.0, 0xFF34B0FF);
+        drawDisc(frameA, w, h, snowPt[0], snowPt[1], 12.0, 0xFFE6F6FF);
+        drawDisc(frameB, w, h, snowPt[0], snowPt[1] - 3.0, 12.0, 0xFFF0FAFF);
+
+        int[] dsA = FroggyCore.downsampleArgb(frameA, w, h, ds);
+        int[] dsB = FroggyCore.downsampleArgb(frameB, w, h, ds);
+        List<FroggyCore.DetectedHarvestTarget> targets =
+                FroggyCore.detectCurrencyAndSparklesDownsampled(dsA, dsB, dsW, dsH, ds, prof, 18);
+
+        java.util.Set<String> foundKinds = new java.util.HashSet<>();
+        for (FroggyCore.DetectedHarvestTarget t : targets) {
+            foundKinds.add(t.kind);
+            assertTrue(Math.hypot(t.screenX - static1[0], t.screenY - static1[1]) > 24.0,
+                    "Static yellow flower must NOT be harvested!");
+            assertTrue(Math.hypot(t.screenX - static2[0], t.screenY - static2[1]) > 24.0,
+                    "Static purple bush must NOT be harvested!");
+            assertTrue(Math.hypot(t.screenX - stashPt[0], t.screenY - stashPt[1]) > 24.0,
+                    "Token overlapping Stash must be ignored to avoid merchant dialog!");
+        }
+        assertTrue(foundKinds.contains("sparkle"), "Expected magic sparkle detection, got " + foundKinds);
+        assertTrue(foundKinds.contains("sun"), "Expected Sun currency token, got " + foundKinds);
+        assertTrue(foundKinds.contains("moon"), "Expected Moon currency token, got " + foundKinds);
+        assertTrue(foundKinds.contains("waterdrop"), "Expected Waterdrop currency token, got " + foundKinds);
+        assertTrue(foundKinds.contains("snowflake"), "Expected Snowflake currency token, got " + foundKinds);
+
+        // 2. Simulate tapping the 2 sparkles: sparkles vanish to green turf and spawn a Waterdrop + Snowflake nearby!
+        int[] postFrame = Arrays.copyOf(frameB, frameB.length);
+        drawDisc(postFrame, w, h, sp1[0], sp1[1], 13.0, 0xFF5FA658); // sparkle 1 vanished to turf
+        drawDisc(postFrame, w, h, sp2[0], sp2[1], 13.0, 0xFF5FA658); // sparkle 2 vanished to turf
+        drawDisc(postFrame, w, h, sp1[0] + 28, sp1[1] - 12, 11.0, 0xFF28A4FF); // spawned waterdrop
+        drawDisc(postFrame, w, h, sp2[0] - 26, sp2[1] - 14, 11.0, 0xFFE6F6FF); // spawned snowflake
+        int[] dsPost = FroggyCore.downsampleArgb(postFrame, w, h, ds);
+        List<FroggyCore.DetectedHarvestTarget> spawned =
+                FroggyCore.detectSpawnedCurrencyDownsampled(dsB, dsPost, dsW, dsH, ds, prof, 18);
+        assertTrue(spawned.size() == 2, "Expected exactly 2 newly spawned currency tokens, got " + spawned.size());
+        java.util.Set<String> spawnedKinds = new java.util.HashSet<>();
+        for (FroggyCore.DetectedHarvestTarget sp : spawned) spawnedKinds.add(sp.kind);
+        assertTrue(spawnedKinds.contains("waterdrop") && spawnedKinds.contains("snowflake"),
+                "Expected spawned waterdrop & snowflake, got " + spawnedKinds);
+
+        // 3. Verify 12-slot (6x2 two-row) inventory drawer detection & color-grouped stacking order!
+        int[] bagFrame = Arrays.copyOf(frameA, frameA.length);
+        int drawerTop = (int) prof.bottomDrawerY;
+        int drawerH = h - drawerTop;
+        drawRect(bagFrame, w, h, 0, drawerTop, w, h, 0xFFF2ECE0);
+        int[] slotCols = new int[] {
+                0xFFE91E63, 0xFF29B6F6, 0xFFFFB300, 0xFF8E24AA, 0xFF43A047, 0xFF546E7A,
+                0xFFFF7043, 0xFF00ACC1, 0xFFD81B60, 0xFF7CB342, 0xFF3949AB, 0xFF6D4C41
+        };
+        double trayX1 = w * 0.10, trayX2 = w * 0.90;
+        double colStep = (trayX2 - trayX1) / 6.0;
+        double row1Y = drawerTop + drawerH * 0.22;
+        double row2Y = drawerTop + drawerH * 0.48;
+        for (int r = 0; r < 2; r++) {
+            double ry = (r == 0) ? row1Y : row2Y;
+            for (int c = 0; c < 6; c++) {
+                double rx = trayX1 + (c + 0.5) * colStep;
+                drawDisc(bagFrame, w, h, rx, ry, 16.0, slotCols[r * 6 + c]);
+            }
+        }
+        int[] bagDs = FroggyCore.downsampleArgb(bagFrame, w, h, ds);
+        List<FroggyCore.DetectedDrawerSlot> bagSlots =
+                FroggyCore.detectDrawerSlotsDownsampled(bagDs, dsW, dsH, ds, prof, 12);
+        assertTrue(bagSlots.size() == 12, "Expected all 12 slots in 6x2 inventory grid, got " + bagSlots.size());
+
+        List<FroggyCore.DetectedIslandItem> sampleGround = Arrays.asList(
+                new FroggyCore.DetectedIslandItem(100, 100, 0.1, 0.1, "crimson", 0.05, 100),
+                new FroggyCore.DetectedIslandItem(200, 200, 0.2, 0.2, "gold", 0.05, 100),
+                new FroggyCore.DetectedIslandItem(300, 300, 0.3, 0.3, "gold", 0.05, 100),
+                new FroggyCore.DetectedIslandItem(400, 400, 0.4, 0.4, "gold", 0.05, 100)
+        );
+        List<FroggyCore.DetectedIslandItem> stackedOrder = FroggyCore.orderItemsForInventoryStacking(sampleGround);
+        assertTrue("gold".equals(stackedOrder.get(0).colorFamily)
+                        && "gold".equals(stackedOrder.get(1).colorFamily)
+                        && "gold".equals(stackedOrder.get(2).colorFamily),
+                "Expected most-frequent color family grouped consecutively first for inventory stacking!");
+
+        passed++;
+        System.out.println("[PASS] testCurrencySparklesSpawnedTokensAnd12SlotInventorySweep (sparkles+4 tokens="
+                + targets.size() + ", spawned=" + spawned.size() + ", 12/12 6x2 bag slots detected!)");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -822,6 +958,7 @@ public final class OptimizerSelfTest {
         testLoadedIslandClosedDrawerBaseGrabAndEmptyTurf();
         testSaturated220AllPlacedItemsNeverThrows();
         testClosedGradientIslandWithYellowItemsAndToggleVerification();
+        testCurrencySparklesSpawnedTokensAnd12SlotInventorySweep();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

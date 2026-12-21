@@ -33,7 +33,7 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.4.2 on Pixel 11 Pro.
+ * Clean 1-Tap Native Control Center for Froggy Geo Studio v2.5.0 on Pixel 11 Pro.
  * - Guided 3-button Android 15/16/17 Restricted Settings unlock.
  * - 1-Tap Unrestricted Battery popup to stop Android's 60-second background auto-disable.
  * - Floating Live HUD + automatic Screen Stay-Awake during runs.
@@ -57,19 +57,21 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
     private static final String[] PATTERN_VALUES = FroggyCore.PATTERNS;
 
     private static final String[] MODE_LABELS = new String[] {
-            "Auto — Organize Island + Place Owned Drawer Items",
-            "Island Only — Rearrange Placed Items (0 Seeds Reverted)",
-            "Drawer Only — Place Owned Items From Inventory"
+            "✨ Full Sweep — Harvest Currency/Sparkles + Collect to Bag & Redeploy Pattern",
+            "🔄 In-Place + Bag — Harvest Currency, Keep Grown Plants on Ground",
+            "☀️ Currency & Sparkles Only — Auto-Tap Sun/Moon/Water/Snow & Sparkles",
+            "🏝️ Island Only — Rearrange Placed Items In-Place",
+            "📦 Inventory Only — Deploy Items From Bag Into Pattern"
     };
-    private static final String[] MODE_VALUES = new String[] { "auto", "island", "drawer" };
+    private static final String[] MODE_VALUES = new String[] { "sweep", "auto", "harvest", "island", "drawer" };
 
     private static final String[] DRAWER_LIMIT_LABELS = new String[] {
-            "All Owned Items — 100–250+ (Unlimited Auto-Scroll)",
-            "Up to 60 Drawer Items + All Placed Island Items",
-            "Up to 25 Drawer Items + All Placed Island Items",
-            "Visible Drawer Row Only + All Placed Island Items"
+            "All Owned Items — up to 240 (Full Bag + Stacks)",
+            "Up to 80 Inventory Items + Remaining Ground Items",
+            "Up to 30 Inventory Items + Remaining Ground Items",
+            "Up to 12 Inventory Slots (1 Single Pull Each)"
     };
-    private static final int[] DRAWER_LIMIT_ITEMS = new int[] { 150, 60, 25, 6 };
+    private static final int[] DRAWER_LIMIT_ITEMS = new int[] { 240, 80, 30, 12 };
     private static final int[] DRAWER_LIMIT_PAGES = new int[] { 25, 16, 7, 1 };
 
     private static final String[] PLANE_LABELS = new String[] {
@@ -274,14 +276,14 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Froggy Geo Studio v2.4.2");
+        title.setText("Froggy Geo Studio v2.5.0");
         title.setTextColor(COL_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("1-Tap Pixel Autopilot • 100–250+ Items • Screen Stay-Awake");
+        subtitle.setText("Currency & Sparkle Harvester • Inventory Sweep & Geometric Redeploy");
         subtitle.setTextColor(COL_EMERALD);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         root.addView(subtitle);
@@ -483,11 +485,26 @@ public class MainActivity extends Activity implements FroggyAccessibilityService
     private void syncDefaultConfig() {
         if (patternSpinner != null && modeSpinner != null && drawerLimitSpinner != null) {
             FroggyAccessibilityService.setDefaultRunConfig(buildCurrentConfig());
+            updatePrimaryButtonLabel();
         }
     }
 
     private void updatePrimaryButtonLabel() {
-        if (skipLaunchCheck != null && skipLaunchCheck.isChecked()) {
+        if (startButton == null) return;
+        String mode = (modeSpinner != null && modeSpinner.getSelectedItemPosition() >= 0
+                && modeSpinner.getSelectedItemPosition() < MODE_VALUES.length)
+                ? MODE_VALUES[modeSpinner.getSelectedItemPosition()]
+                : "sweep";
+        boolean skip = skipLaunchCheck != null && skipLaunchCheck.isChecked();
+        if ("harvest".equals(mode)) {
+            startButton.setText(skip
+                    ? "▶ HARVEST SPARKLES & CURRENCY (4s COUNTDOWN)"
+                    : "▶ AUTO-OPEN FROGGY'S WORLD & HARVEST CURRENCY");
+        } else if ("sweep".equals(mode)) {
+            startButton.setText(skip
+                    ? "▶ HARVEST + COLLECT TO BAG & REDEPLOY (4s)"
+                    : "▶ HARVEST CURRENCY + COLLECT & ORGANIZE");
+        } else if (skip) {
             startButton.setText("▶ ORGANIZE OPEN FROGGY'S WORLD (4s COUNTDOWN)");
         } else {
             startButton.setText("▶ AUTO-OPEN FROGGY'S WORLD & ORGANIZE MY ITEMS");

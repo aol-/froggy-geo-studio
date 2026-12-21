@@ -1168,6 +1168,39 @@ class DetectedIslandItem:
     pixel_area: int
 
 
+@dataclass
+class DetectedHarvestTarget:
+    screen_x: float
+    screen_y: float
+    u: float
+    v: float
+    kind: str  # "sparkle", "sun", "moon", "waterdrop", "snowflake"
+    confidence: float
+    pixel_area: int
+
+
+def classify_currency_token_rgb(r: float, g: float, b: float, turf_luma: float = 120.0) -> Optional[str]:
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    mx = max(r, g, b)
+    mn = min(r, g, b)
+    if r >= 215.0 and g >= 150.0 and b <= 115.0 and (r - b) >= 108.0 and r >= g - 8.0:
+        return "sun"
+    if b >= 188.0 and g >= 118.0 and r <= 118.0 and (b - r) >= 85.0 and b >= g - 8.0:
+        return "waterdrop"
+    if r >= 208.0 and g >= 220.0 and b >= 232.0 and (mx - mn) <= 38.0 and luma >= max(210.0, turf_luma + 28.0):
+        return "snowflake"
+    if (
+        r >= 205.0
+        and g >= 192.0
+        and 122.0 <= b <= 226.0
+        and abs(r - g) <= 32.0
+        and (r - b) >= 18.0
+        and luma >= max(185.0, turf_luma + 42.0)
+    ):
+        return "moon"
+    return None
+
+
 class FroggyVisionScanner:
     """Stateless pure-Python computer vision & UIAutomator parser for Froggy's World."""
 
@@ -1305,80 +1338,85 @@ class FroggyVisionScanner:
         img: PurePngImage,
         profile: fgs.IslandProfile,
         num_cols: int = 5,
+        num_rows: int = 1,
     ) -> List[DetectedDrawerSlot]:
         """
         Scans the open bottom inventory drawer strip (y >= bottom_drawer_y) across
-        `num_cols` horizontal card cells and returns slots containing owned items
-        (distinguishing occupied item cards from flat empty slots via local variance
-        and foreground icon pixel density).
+        `num_rows x num_cols` card cells (supporting both 5-column strips and 12-slot
+        6x2/4x3 inventory grids) and returns occupied item slots.
         """
         ds = img.downsample
         drawer_top = int(profile.bottom_drawer_y)
         drawer_h = max(120, profile.height - drawer_top)
-        band_y1 = int((drawer_top + drawer_h * 0.18) / ds)
-        band_y2 = int((drawer_top + drawer_h * 0.72) / ds)
+        rows = max(1, num_rows)
+        band_y1 = int((drawer_top + drawer_h * (0.08 if rows > 1 else 0.18)) / ds)
+        band_y2 = int(min(profile.height * 0.888, drawer_top + drawer_h * (0.80 if rows > 1 else 0.72)) / ds)
         tray_x1 = int((profile.width * 0.08) / ds)
         tray_x2 = int((profile.width * 0.92) / ds)
         cell_w = max(4, (tray_x2 - tray_x1) // num_cols)
+        cell_h = max(4, (band_y2 - band_y1) // rows)
 
         slots: List[DetectedDrawerSlot] = []
-        for idx in range(num_cols):
-            cx1 = tray_x1 + idx * cell_w + max(1, cell_w // 8)
-            cx2 = tray_x1 + (idx + 1) * cell_w - max(1, cell_w // 8)
-            cy1 = max(0, band_y1)
-            cy2 = min(img.height, band_y2)
-            if cx2 <= cx1 or cy2 <= cy1:
-                continue
+        for r_idx in range(rows):
+            ry1 = max(0, band_y1 + r_idx * cell_h + (max(1, cell_h // 10) if rows > 1 else 0))
+            ry2 = min(img.height, band_y1 + (r_idx + 1) * cell_h - (max(1, cell_h // 10) if rows > 1 else 0))
+            for idx in range(num_cols):
+                cx1 = tray_x1 + idx * cell_w + max(1, cell_w // 8)
+                cx2 = tray_x1 + (idx + 1) * cell_w - max(1, cell_w // 8)
+                cy1 = ry1
+                cy2 = ry2
+                if cx2 <= cx1 or cy2 <= cy1:
+                    continue
 
-            # Sample border pixels of this card cell to estimate card background RGB
-            border_r: List[int] = []
-            border_g: List[int] = []
-            border_b: List[int] = []
-            for x in range(cx1, cx2):
-                for y in (cy1, cy2 - 1):
-                    r, g, b = img.get_rgb_ds(x, y)
-                    border_r.append(r)
-                    border_g.append(g)
-                    border_b.append(b)
-            border_r.sort()
-            border_g.sort()
-            border_b.sort()
-            mid = len(border_r) // 2
-            bg_r, bg_g, bg_b = border_r[mid], border_g[mid], border_b[mid]
+                # Sample border pixels of this card cell to estimate card background RGB
+                border_r: List[int] = []
+                border_g: List[int] = []
+                border_b: List[int] = []
+                for x in range(cx1, cx2):
+                    for y in (cy1, cy2 - 1):
+                        r, g, b = img.get_rgb_ds(x, y)
+                        border_r.append(r)
+                        border_g.append(g)
+                        border_b.append(b)
+                border_r.sort()
+                border_g.sort()
+                border_b.sort()
+                mid = len(border_r) // 2
+                bg_r, bg_g, bg_b = border_r[mid], border_g[mid], border_b[mid]
 
-            fg_r = fg_g = fg_b = 0.0
-            fg_cnt = 0
-            total = 0
-            dist_sum = 0.0
-            for y in range(cy1 + 1, cy2 - 1):
-                for x in range(cx1 + 1, cx2 - 1):
-                    r, g, b = img.get_rgb_ds(x, y)
-                    d = math.sqrt((r - bg_r) ** 2 + (g - bg_g) ** 2 + (b - bg_b) ** 2)
-                    dist_sum += d
-                    total += 1
-                    if d > 38.0:
-                        fg_cnt += 1
-                        fg_r += r
-                        fg_g += g
-                        fg_b += b
+                fg_r = fg_g = fg_b = 0.0
+                fg_cnt = 0
+                total = 0
+                dist_sum = 0.0
+                for y in range(cy1 + 1, cy2 - 1):
+                    for x in range(cx1 + 1, cx2 - 1):
+                        r, g, b = img.get_rgb_ds(x, y)
+                        d = math.sqrt((r - bg_r) ** 2 + (g - bg_g) ** 2 + (b - bg_b) ** 2)
+                        dist_sum += d
+                        total += 1
+                        if d > 38.0:
+                            fg_cnt += 1
+                            fg_r += r
+                            fg_g += g
+                            fg_b += b
 
-            if total == 0:
-                continue
-            fg_ratio = fg_cnt / total
-            mean_dist = dist_sum / total
-            if fg_ratio >= 0.09 and mean_dist >= 12.0:
-                col_fam = classify_rgb_family(fg_r / max(1, fg_cnt), fg_g / max(1, fg_cnt), fg_b / max(1, fg_cnt))
-                sx = ((cx1 + cx2) * 0.5) * ds
-                sy = ((cy1 + cy2) * 0.5) * ds
-                slots.append(
-                    DetectedDrawerSlot(
-                        slot_idx=idx,
-                        screen_x=round(sx, 1),
-                        screen_y=round(sy, 1),
-                        color_family=col_fam,
-                        confidence=round(min(1.0, fg_ratio * 2.5), 2),
+                if total == 0:
+                    continue
+                fg_ratio = fg_cnt / total
+                mean_dist = dist_sum / total
+                if fg_ratio >= 0.09 and mean_dist >= 12.0:
+                    col_fam = classify_rgb_family(fg_r / max(1, fg_cnt), fg_g / max(1, fg_cnt), fg_b / max(1, fg_cnt))
+                    sx = ((cx1 + cx2) * 0.5) * ds
+                    sy = ((cy1 + cy2) * 0.5) * ds
+                    slots.append(
+                        DetectedDrawerSlot(
+                            slot_idx=r_idx * num_cols + idx,
+                            screen_x=round(sx, 1),
+                            screen_y=round(sy, 1),
+                            color_family=col_fam,
+                            confidence=round(min(1.0, fg_ratio * 2.5), 2),
+                        )
                     )
-                )
         return slots
 
     @classmethod
@@ -1481,6 +1519,240 @@ class FroggyVisionScanner:
         blobs.sort(key=lambda b: -b.pixel_area)
         return blobs[:max_items]
 
+    @classmethod
+    def detect_currency_and_sparkles(
+        cls,
+        img_a: PurePngImage,
+        img_b: Optional[PurePngImage],
+        profile: fgs.IslandProfile,
+        max_targets: int = 18,
+    ) -> List[DetectedHarvestTarget]:
+        """Detects twinkling magic ground sparkles & Sun/Moon/Waterdrop/Snowflake currency icons."""
+        ds = img_a.downsample
+        has_b = img_b is not None and img_b.width == img_a.width and img_b.height == img_a.height
+        x1 = max(1, int((profile.width * 0.06) / ds))
+        x2 = min(img_a.width - 1, int((profile.width * 0.94) / ds))
+        y1 = max(1, int((profile.top_header_y + 20) / ds))
+        y2 = min(img_a.height - 1, int(min(profile.bottom_drawer_y - 12, profile.height * 0.86) / ds))
+
+        rs: List[int] = []
+        gs: List[int] = []
+        bs: List[int] = []
+        for dy in range(y1, y2, 2):
+            sy = dy * ds
+            for dx in range(x1, x2, 2):
+                u, v = profile.screen_to_island(dx * ds, sy)
+                if profile.superellipse_norm(u, v) <= profile.island_radius * 0.85:
+                    r, g, b = img_a.get_rgb_ds(dx, dy)
+                    rs.append(r)
+                    gs.append(g)
+                    bs.append(b)
+        if rs:
+            rs.sort()
+            gs.sort()
+            bs.sort()
+            tr, tg, tb = rs[len(rs) // 2], gs[len(gs) // 2], bs[len(bs) // 2]
+        else:
+            tr, tg, tb = 80, 150, 84
+        turf_luma = 0.299 * tr + 0.587 * tg + 0.114 * tb
+
+        cand_pts: Dict[Tuple[int, int], Tuple[bool, float]] = {}
+        for dy in range(y1, y2):
+            sy = dy * ds
+            for dx in range(x1, x2):
+                u, v = profile.screen_to_island(dx * ds, sy)
+                if profile.superellipse_norm(u, v) > profile.island_radius * 0.98:
+                    continue
+                if profile.stash_clearance(u, v, r=0.02) < 0.0:
+                    continue
+                if profile.house_clearance(u, v, r=-0.05) < 0.0:
+                    continue
+                r_a, g_a, b_a = img_a.get_rgb_ds(dx, dy)
+                l_a = 0.299 * r_a + 0.587 * g_a + 0.114 * b_a
+                d_turf_a = math.sqrt((r_a - tr) ** 2 + (g_a - tg) ** 2 + (b_a - tb) ** 2)
+                tok_a = classify_currency_token_rgb(r_a, g_a, b_a, turf_luma)
+                if has_b and img_b is not None:
+                    r_b, g_b, b_b = img_b.get_rgb_ds(dx, dy)
+                    l_b = 0.299 * r_b + 0.587 * g_b + 0.114 * b_b
+                    td = math.sqrt((r_a - r_b) ** 2 + (g_a - g_b) ** 2 + (b_a - b_b) ** 2)
+                    max_l = max(l_a, l_b)
+                    max_ch = max(r_a, g_a, b_a, r_b, g_b, b_b)
+                    is_tw = td >= 20.0 and max_l >= max(150.0, turf_luma + 30.0) and max_ch >= 180
+                    tok_b = classify_currency_token_rgb(r_b, g_b, b_b, turf_luma)
+                    d_turf_b = math.sqrt((r_b - tr) ** 2 + (g_b - tg) ** 2 + (b_b - tb) ** 2)
+                    is_tok = (tok_a is not None and d_turf_a >= 40.0) or (tok_b is not None and d_turf_b >= 40.0)
+                    if is_tw or is_tok:
+                        cand_pts[(dx, dy)] = (is_tw, td)
+                elif tok_a is not None and d_turf_a >= 42.0:
+                    cand_pts[(dx, dy)] = (False, 0.0)
+
+        visited: set[Tuple[int, int]] = set()
+        ds_area = ds * ds
+        max_area = (profile.width * 0.08) ** 2
+        raw_hits: List[DetectedHarvestTarget] = []
+        for seed in cand_pts:
+            if seed in visited:
+                continue
+            visited.add(seed)
+            q: deque[Tuple[int, int]] = deque([seed])
+            comp: List[Tuple[int, int]] = []
+            tw_cnt = 0
+            both_tok_cnt = 0
+            max_td = 0.0
+            sum_td = 0.0
+            max_luma = 0.0
+            votes: Dict[str, int] = {}
+            sum_r = sum_g = sum_b = 0.0
+            while q:
+                cx, cy = q.popleft()
+                comp.append((cx, cy))
+                is_tw, td = cand_pts[(cx, cy)]
+                if is_tw:
+                    tw_cnt += 1
+                max_td = max(max_td, td)
+                sum_td += td
+                ra, ga, ba = img_a.get_rgb_ds(cx, cy)
+                la = 0.299 * ra + 0.587 * ga + 0.114 * ba
+                ru, gu, bu = ra, ga, ba
+                tok_in_a = classify_currency_token_rgb(ra, ga, ba, turf_luma) is not None
+                if has_b and img_b is not None:
+                    rb, gb, bb = img_b.get_rgb_ds(cx, cy)
+                    lb = 0.299 * rb + 0.587 * gb + 0.114 * bb
+                    max_luma = max(max_luma, la, lb)
+                    if lb > la:
+                        ru, gu, bu = rb, gb, bb
+                    if tok_in_a and classify_currency_token_rgb(rb, gb, bb, turf_luma) is not None:
+                        both_tok_cnt += 1
+                else:
+                    max_luma = max(max_luma, la)
+                    if tok_in_a:
+                        both_tok_cnt += 1
+                sum_r += ru
+                sum_g += gu
+                sum_b += bu
+                tk = classify_currency_token_rgb(ru, gu, bu, turf_luma)
+                if tk:
+                    votes[tk] = votes.get(tk, 0) + 1
+                for ox in (-1, 0, 1):
+                    for oy in (-1, 0, 1):
+                        if ox == 0 and oy == 0:
+                            continue
+                        nb = (cx + ox, cy + oy)
+                        if nb in cand_pts and nb not in visited:
+                            visited.add(nb)
+                            q.append(nb)
+
+            orig_area = len(comp) * ds_area
+            if orig_area < 24 or orig_area > max_area:
+                continue
+            xs = [p[0] for p in comp]
+            ys = [p[1] for p in comp]
+            span_w = (max(xs) - min(xs) + 1) * ds
+            span_h = (max(ys) - min(ys) + 1) * ds
+            if span_w > profile.width * 0.082 or span_h > profile.width * 0.085:
+                continue
+            fill = orig_area / max(1.0, span_w * span_h)
+            mean_td = sum_td / len(comp)
+            tok_kind = max(votes.items(), key=lambda kv: kv[1])[0] if votes else classify_currency_token_rgb(
+                sum_r / len(comp), sum_g / len(comp), sum_b / len(comp), turf_luma
+            )
+            if has_b and not (tw_cnt >= 2 or max_td >= 20.0 or mean_td >= 8.0 or (tok_kind and max_luma >= 235.0 and fill >= 0.42)):
+                continue
+            both_tok_frac = both_tok_cnt / len(comp)
+            if tok_kind and both_tok_frac >= 0.35 and fill >= 0.34:
+                kind = tok_kind
+            elif has_b and (tw_cnt >= 2 or max_td >= 22.0):
+                kind = "sparkle"
+            else:
+                kind = tok_kind or "sparkle"
+            sx = (sum(xs) / len(comp)) * ds
+            sy = (sum(ys) / len(comp)) * ds
+            u, v = profile.screen_to_island(sx, sy)
+            raw_hits.append(DetectedHarvestTarget(round(sx, 1), round(sy, 1), round(u, 4), round(v, 4), kind, 0.9, orig_area))
+
+        raw_hits.sort(key=lambda h: (0 if h.kind == "sparkle" else 1, -h.pixel_area))
+        kept: List[DetectedHarvestTarget] = []
+        min_sep = max(20.0, profile.width * 0.036)
+        for h in raw_hits:
+            if all(math.hypot(h.screen_x - ex.screen_x, h.screen_y - ex.screen_y) >= min_sep for ex in kept):
+                kept.append(h)
+                if len(kept) >= max_targets:
+                    break
+        return kept
+
+    @classmethod
+    def detect_spawned_currency(
+        cls,
+        pre_img: PurePngImage,
+        post_img: PurePngImage,
+        profile: fgs.IslandProfile,
+        max_targets: int = 18,
+    ) -> List[DetectedHarvestTarget]:
+        """Detects newly spawned currency icons appearing after tapping magic sparkling ground spots."""
+        ds = post_img.downsample
+        x1 = max(1, int((profile.width * 0.06) / ds))
+        x2 = min(post_img.width - 1, int((profile.width * 0.94) / ds))
+        y1 = max(1, int((profile.top_header_y + 20) / ds))
+        y2 = min(post_img.height - 1, int(min(profile.bottom_drawer_y - 12, profile.height * 0.86) / ds))
+
+        rs: List[int] = []
+        gs: List[int] = []
+        bs: List[int] = []
+        for dy in range(y1, y2, 2):
+            for dx in range(x1, x2, 2):
+                u, v = profile.screen_to_island(dx * ds, dy * ds)
+                if profile.superellipse_norm(u, v) <= profile.island_radius * 0.85:
+                    r, g, b = post_img.get_rgb_ds(dx, dy)
+                    rs.append(r)
+                    gs.append(g)
+                    bs.append(b)
+        tr, tg, tb = (sorted(rs)[len(rs) // 2], sorted(gs)[len(gs) // 2], sorted(bs)[len(bs) // 2]) if rs else (80, 150, 84)
+        turf_luma = 0.299 * tr + 0.587 * tg + 0.114 * tb
+
+        pts: set[Tuple[int, int]] = set()
+        for dy in range(y1, y2):
+            for dx in range(x1, x2):
+                u, v = profile.screen_to_island(dx * ds, dy * ds)
+                if profile.superellipse_norm(u, v) > profile.island_radius * 0.98 or profile.stash_clearance(u, v, r=0.02) < 0.0:
+                    continue
+                r0, g0, b0 = pre_img.get_rgb_ds(dx, dy)
+                r1, g1, b1 = post_img.get_rgb_ds(dx, dy)
+                if (r0 - r1) ** 2 + (g0 - g1) ** 2 + (b0 - b1) ** 2 >= 30 * 30 and (r1 - tr) ** 2 + (g1 - tg) ** 2 + (b1 - tb) ** 2 >= 38 * 38:
+                    pts.add((dx, dy))
+
+        visited: set[Tuple[int, int]] = set()
+        ds_area = ds * ds
+        hits: List[DetectedHarvestTarget] = []
+        for seed in pts:
+            if seed in visited:
+                continue
+            visited.add(seed)
+            q: deque[Tuple[int, int]] = deque([seed])
+            comp: List[Tuple[int, int]] = []
+            votes: Dict[str, int] = {}
+            while q:
+                cx, cy = q.popleft()
+                comp.append((cx, cy))
+                r1, g1, b1 = post_img.get_rgb_ds(cx, cy)
+                tk = classify_currency_token_rgb(r1, g1, b1, turf_luma)
+                if tk:
+                    votes[tk] = votes.get(tk, 0) + 1
+                for ox in (-1, 0, 1):
+                    for oy in (-1, 0, 1):
+                        nb = (cx + ox, cy + oy)
+                        if nb in pts and nb not in visited:
+                            visited.add(nb)
+                            q.append(nb)
+            orig_area = len(comp) * ds_area
+            if orig_area < 24 or orig_area > (profile.width * 0.085) ** 2:
+                continue
+            sx = (sum(p[0] for p in comp) / len(comp)) * ds
+            sy = (sum(p[1] for p in comp) / len(comp)) * ds
+            u, v = profile.screen_to_island(sx, sy)
+            kind = max(votes.items(), key=lambda kv: kv[1])[0] if votes else "sun"
+            hits.append(DetectedHarvestTarget(round(sx, 1), round(sy, 1), round(u, 4), round(v, 4), kind, 0.95, orig_area))
+        return hits[:max_targets]
+
 
 # ---------------------------------------------------------------------------
 # End-to-End Live Autopilot Orchestrator
@@ -1569,8 +1841,8 @@ def run_autopilot(
       6. Executes live hold-dwell-glide drags with foreground emergency-stop checks
          (and scrolls through drawer pages to place additional owned drawer items!).
     """
-    if mode not in ("auto", "drawer", "island"):
-        raise ValueError("mode must be 'auto', 'drawer', or 'island'")
+    if mode not in ("sweep", "auto", "harvest", "drawer", "island"):
+        raise ValueError("mode must be 'sweep', 'auto', 'harvest', 'drawer', or 'island'")
 
     serial = adb.ensure_connected()
     w, h = adb.get_screen_size()
@@ -1609,8 +1881,8 @@ def run_autopilot(
         profile.house = fgs.CircleObstacle(u=house_uv[0], v=house_uv[1], r=profile.house.r)
         print(f"Auto-calibrated Mushroom House at island ({house_uv[0]:.2f}, {house_uv[1]:.2f})")
 
-    detected_island = FroggyVisionScanner.detect_placed_island_blobs(img, profile) if mode in ("auto", "island") else []
-    detected_drawer = FroggyVisionScanner.detect_drawer_slots(img, profile) if mode in ("auto", "drawer") else []
+    detected_island = FroggyVisionScanner.detect_placed_island_blobs(img, profile) if mode in ("sweep", "auto", "island") else []
+    detected_drawer = FroggyVisionScanner.detect_drawer_slots(img, profile) if mode in ("sweep", "auto", "drawer") else []
     print(
         f"Live vision scan: {len(detected_island)} placed island item(s), "
         f"{len(detected_drawer)} owned drawer slot(s) visible on page 1."

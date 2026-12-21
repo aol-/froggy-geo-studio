@@ -807,6 +807,90 @@ class TestStudioLiveHttpApi(unittest.TestCase):
                     d = math.hypot(ui - uj, vi - vj)
                     self.assertGreaterEqual(d, ri + rj - 0.002)
 
+    def test_currency_sparkles_spawn_and_12_slot_inventory(self) -> None:
+        import froggy_autopilot as fap
+
+        w, h = 336, 748
+        prof = fgs.build_device_profile(resolution=f"{w}x{h}")
+        rgba_a = bytearray(w * h * 4)
+
+        def set_px(buf: bytearray, x: int, y: int, r: int, g: int, b: int) -> None:
+            if 0 <= x < w and 0 <= y < h:
+                off = (y * w + x) * 4
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3] = r, g, b, 255
+
+        for y in range(h):
+            for x in range(w):
+                u, v = prof.screen_to_island(x, y)
+                if prof.superellipse_norm(u, v) <= prof.island_radius:
+                    set_px(rgba_a, x, y, 76, 152, 84)
+                else:
+                    set_px(rgba_a, x, y, 110, 176, 225)
+
+        def draw_disc(buf: bytearray, cx: float, cy: float, rad: int, rgb: tuple[int, int, int]) -> None:
+            ix, iy = int(round(cx)), int(round(cy))
+            for dy in range(-rad, rad + 1):
+                for dx in range(-rad, rad + 1):
+                    if dx * dx + dy * dy <= rad * rad:
+                        set_px(buf, ix + dx, iy + dy, *rgb)
+
+        # Static flower (identical in A & B -> ignored)
+        st_x, st_y = prof.island_to_screen(-0.48, 0.30)
+        draw_disc(rgba_a, st_x, st_y, 7, (205, 168, 52))
+        rgba_b = bytearray(rgba_a)
+
+        # Twinkling sparkle + Sun + Moon + Waterdrop + Snowflake bobbing between A & B
+        sp_x, sp_y = prof.island_to_screen(0.18, 0.44)
+        for d in range(-6, 7):
+            set_px(rgba_b, int(sp_x) + d, int(sp_y), 255, 245, 160)
+            set_px(rgba_b, int(sp_x), int(sp_y) + d, 255, 245, 160)
+            set_px(rgba_b, int(sp_x) + d, int(sp_y) + 1, 255, 245, 160)
+            set_px(rgba_b, int(sp_x) + 1, int(sp_y) + d, 255, 245, 160)
+
+        for (u, v, rgb_a, rgb_b) in (
+            (0.42, 0.14, (255, 200, 30), (255, 210, 42)),    # sun
+            (-0.34, 0.18, (238, 232, 162), (244, 238, 172)),  # moon
+            (0.24, -0.42, (40, 164, 255), (52, 176, 255)),    # waterdrop
+            (-0.08, 0.24, (230, 246, 255), (242, 250, 255)),  # snowflake
+        ):
+            tx, ty = prof.island_to_screen(u, v)
+            draw_disc(rgba_a, tx, ty, 6, rgb_a)
+            draw_disc(rgba_b, tx, ty - 2, 6, rgb_b)
+
+        img_a = fap.decode_png_rgba(fap.encode_png_rgba(w, h, bytes(rgba_a)), downsample=1)
+        img_b = fap.decode_png_rgba(fap.encode_png_rgba(w, h, bytes(rgba_b)), downsample=1)
+        targets = fap.FroggyVisionScanner.detect_currency_and_sparkles(img_a, img_b, prof)
+        kinds = {t.kind for t in targets}
+        for req_k in ("sparkle", "sun", "moon", "waterdrop", "snowflake"):
+            self.assertIn(req_k, kinds)
+
+        # Spawned waterdrop after sparkle vanishes to turf
+        rgba_post = bytearray(rgba_b)
+        draw_disc(rgba_post, sp_x, sp_y, 7, (76, 152, 84))
+        draw_disc(rgba_post, sp_x + 16, sp_y - 8, 6, (40, 164, 255))
+        img_post = fap.decode_png_rgba(fap.encode_png_rgba(w, h, bytes(rgba_post)), downsample=1)
+        spawned = fap.FroggyVisionScanner.detect_spawned_currency(img_b, img_post, prof)
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0].kind, "waterdrop")
+
+        # 12-slot 6x2 inventory grid detection
+        drawer_top = int(prof.bottom_drawer_y)
+        drawer_h = h - drawer_top
+        for y in range(drawer_top, h):
+            for x in range(w):
+                set_px(rgba_a, x, y, 240, 232, 218)
+        tray_x1, tray_x2 = int(w * 0.08), int(w * 0.92)
+        col_w = (tray_x2 - tray_x1) / 6.0
+        band_y1 = drawer_top + drawer_h * 0.08
+        band_y2 = min(h * 0.888, drawer_top + drawer_h * 0.80)
+        row_h = (band_y2 - band_y1) / 2.0
+        for r in range(2):
+            for c in range(6):
+                draw_disc(rgba_a, tray_x1 + (c + 0.5) * col_w, band_y1 + (r + 0.5) * row_h, 8, (220, 60 + r * 80, 90 + c * 20))
+        img_bag = fap.decode_png_rgba(fap.encode_png_rgba(w, h, bytes(rgba_a)), downsample=1)
+        bag_slots = fap.FroggyVisionScanner.detect_drawer_slots(img_bag, prof, num_cols=6, num_rows=2)
+        self.assertEqual(len(bag_slots), 12)
+
 
 if __name__ == "__main__":
     unittest.main()
