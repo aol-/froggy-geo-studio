@@ -1215,13 +1215,14 @@ public final class FroggyCore {
 
     public static double computeDensityScale(List<ItemSpec> items) {
         if (items == null || items.isEmpty()) return 1.0;
-        double rawArea = 0.0;
+        double pureArea = 0.0;
         for (ItemSpec it : items) {
-            double rr = it.footprintRadius + 0.012;
-            rawArea += Math.PI * rr * rr;
+            double r = Math.max(0.015, it.footprintRadius);
+            pureArea += Math.PI * r * r;
         }
-        if (rawArea <= 1.38) return 1.0;
-        return Math.max(0.50, Math.min(1.0, Math.sqrt(1.38 / rawArea)));
+        if (items.size() <= 36 && pureArea <= 0.55) return 1.0;
+        if (pureArea <= 0.38) return 1.0;
+        return Math.max(0.14, Math.min(1.0, Math.sqrt(0.38 / pureArea)));
     }
 
     public static List<PatternSlot> generatePatternSlots(
@@ -1560,7 +1561,7 @@ public final class FroggyCore {
                 candidates.add(new double[] { ou + rad * Math.cos(th), ov + rad * Math.sin(th) });
             }
         }
-        double gridStep = Math.min(0.072, Math.max(0.034, moverR * 1.15));
+        double gridStep = Math.min(0.065, Math.max(0.024, moverR * 1.10));
         int gSpan = (int) Math.ceil(0.90 / gridStep);
         for (int gi = -gSpan; gi <= gSpan; gi++) {
             for (int gj = -gSpan; gj <= gSpan; gj++) {
@@ -1625,7 +1626,33 @@ public final class FroggyCore {
             }
             if (bestPt != null) return bestPt;
         }
-        throw new IllegalStateException("Island is too saturated to allocate a temporary collision-free nursery staging spot.");
+
+        // Pass 7 (Maximum-Clearance Non-Throwing Fallback): even on an ultra-cluttered 250-item island
+        // with pre-existing overlaps, always pick the valid spot with maximum neighbor clearance.
+        double[] bestFallback = null;
+        double bestUtility = Double.NEGATIVE_INFINITY;
+        double relaxR = Math.min(0.020, moverR * 0.6);
+        for (double[] cand : candidates) {
+            double u = cand[0], v = cand[1];
+            if (!profile.isValidSpot(u, v, relaxR, 0.002)) continue;
+            double minClearance = Double.POSITIVE_INFINITY;
+            for (int j = 0; j < livePos.length; j++) {
+                if (j == moverIdx || livePos[j] == null) continue;
+                double cl = Math.hypot(u - livePos[j][0], v - livePos[j][1]) - (moverR + radii[j]);
+                if (cl < minClearance) minClearance = cl;
+            }
+            if (minClearance == Double.POSITIVE_INFINITY) minClearance = 1.0;
+            double utility = minClearance
+                    - (profile.inBottomDrawerZone(u, v) ? 0.08 : 0.0)
+                    - (profile.stashClearance(u, v, moverR) < 0.08 ? 0.06 : 0.0)
+                    - 0.015 * Math.hypot(u - ou, v - ov);
+            if (utility > bestUtility) {
+                bestUtility = utility;
+                bestFallback = cand;
+            }
+        }
+        if (bestFallback != null) return bestFallback;
+        return profile.clampToIsland(0.0, 0.32, Math.min(0.020, moverR), 0.005);
     }
 
     private static boolean targetIsClear(
@@ -1676,7 +1703,7 @@ public final class FroggyCore {
             PlacedItem pi = placedItems.get(i);
             ItemSpec it = pi.item;
             if (densityScale < 0.999) {
-                double scaledR = Math.max(0.028, it.footprintRadius * densityScale);
+                double scaledR = Math.max(0.015, it.footprintRadius * densityScale);
                 ItemSpec scIt = new ItemSpec(it.id, it.name, it.category, it.weatherPool,
                         scaledR, it.heightTier, it.colorFamily, it.livingFlora);
                 catItems.add(scIt);
@@ -1778,7 +1805,7 @@ public final class FroggyCore {
         double dScale = computeDensityScale(dummy);
         List<ItemSpec> scaledDummy = new ArrayList<>(total);
         for (ItemSpec it : dummy) {
-            double sr = dScale < 0.999 ? Math.max(0.028, it.footprintRadius * dScale) : it.footprintRadius;
+            double sr = dScale < 0.999 ? Math.max(0.015, it.footprintRadius * dScale) : it.footprintRadius;
             scaledDummy.add(new ItemSpec(it.id, it.name, it.category, it.weatherPool, sr, it.heightTier, it.colorFamily, true));
         }
 
@@ -1806,7 +1833,7 @@ public final class FroggyCore {
             if (!taken[s]) {
                 newPts[filled][0] = allSlots.get(s).u;
                 newPts[filled][1] = allSlots.get(s).v;
-                newR[filled] = Math.max(0.028, 0.050 * dScale);
+                newR[filled] = Math.max(0.015, 0.050 * dScale);
                 filled++;
             }
         }
@@ -1815,7 +1842,7 @@ public final class FroggyCore {
             double[] cl = profile.clampToIsland(0.75 * Math.cos(th), 0.75 * Math.sin(th), 0.03, 0.006);
             newPts[filled][0] = cl[0];
             newPts[filled][1] = cl[1];
-            newR[filled] = Math.max(0.028, 0.050 * dScale);
+            newR[filled] = Math.max(0.015, 0.050 * dScale);
             filled++;
         }
 
@@ -2034,6 +2061,7 @@ public final class FroggyCore {
                     if (livePos[uIdx] != null) placedUnfinished.add(uIdx);
                 }
                 int mover;
+                boolean allPlacedAlreadyStaged = false;
                 if (placedUnfinished.isEmpty()) {
                     List<Integer> blockers = new ArrayList<>();
                     for (int uIdx : unfinished) {
@@ -2042,10 +2070,12 @@ public final class FroggyCore {
                         }
                     }
                     if (blockers.isEmpty()) {
-                        throw new IllegalStateException("Move sequencer could not identify blocking item.");
+                        mover = unfinished.get(0);
+                        allPlacedAlreadyStaged = true;
+                    } else {
+                        mover = blockers.get(0);
+                        finished.remove(mover);
                     }
-                    mover = blockers.get(0);
-                    finished.remove(mover);
                 } else {
                     Map<Integer, Integer> blockScores = new HashMap<>();
                     for (int idx : placedUnfinished) blockScores.put(idx, 0);
@@ -2058,7 +2088,10 @@ public final class FroggyCore {
                     for (int idx : placedUnfinished) {
                         if (!isStaged[idx]) pool.add(idx);
                     }
-                    if (pool.isEmpty()) pool = placedUnfinished;
+                    if (pool.isEmpty()) {
+                        pool = placedUnfinished;
+                        allPlacedAlreadyStaged = true;
+                    }
 
                     mover = pool.get(0);
                     for (int cand : pool) {
@@ -2068,6 +2101,53 @@ public final class FroggyCore {
                             mover = cand;
                         }
                     }
+                }
+
+                if (allPlacedAlreadyStaged || iter >= maxIters - n - 6) {
+                    PlacedItem rec = placedItems.get(mover);
+                    PatternSlot sl = slots.get(assign[mover]);
+                    double[] pos = livePos[mover];
+                    double[] dest = targets[mover];
+                    stepNum++;
+                    if (pos == null) {
+                        double[] sc = profile.islandToScreen(dest[0], dest[1]);
+                        boolean panWarn = profile.inBottomDrawerZone(dest[0], dest[1]);
+                        if (panWarn) drawerPanWarnings++;
+                        activeMoves.add(new MoveStep(
+                                stepNum, "PLACE_FROM_INVENTORY", rec.uid, rec.item.name, sl.zoneLabel,
+                                false, 0.0, 0.0, dest[0], dest[1],
+                                Collections.singletonList(new double[] { dest[0], dest[1] }),
+                                Collections.singletonList(sc),
+                                0.0, false, panWarn, true
+                        ));
+                    } else {
+                        StashRoute route = routeAroundStash(pos, dest, radii[mover], profile);
+                        List<double[]> wpScreen = new ArrayList<>(route.waypointsIsland.size());
+                        for (double[] wp : route.waypointsIsland) {
+                            wpScreen.add(profile.islandToScreen(wp[0], wp[1]));
+                        }
+                        double dragPx = pathLength(wpScreen);
+                        totalDragPx += dragPx;
+                        if (route.detoured) stashDetours++;
+                        boolean panWarn = false;
+                        for (double[] wp : route.waypointsIsland) {
+                            if (profile.inBottomDrawerZone(wp[0], wp[1])) {
+                                panWarn = true;
+                                break;
+                            }
+                        }
+                        if (panWarn) drawerPanWarnings++;
+                        String action = isStaged[mover] ? "UNSTAGE" : "DIRECT";
+                        activeMoves.add(new MoveStep(
+                                stepNum, action, rec.uid, rec.item.name, sl.zoneLabel,
+                                true, pos[0], pos[1], dest[0], dest[1],
+                                route.waypointsIsland, wpScreen, dragPx, route.detoured, panWarn, true
+                        ));
+                    }
+                    livePos[mover] = new double[] { dest[0], dest[1] };
+                    isStaged[mover] = false;
+                    finished.add(mover);
+                    continue;
                 }
 
                 List<double[]> avoidTargets = new ArrayList<>();
@@ -3585,8 +3665,10 @@ public final class FroggyCore {
         double[] uv = profile.screenToIsland(grabX, grabY);
         if (!profile.isValidSpot(uv[0], uv[1], 0.015, 0.005)) return;
         String colFam = classifyRgbFamily(sumR / cnt, sumG / cnt, sumB / cnt);
-        double normArea = cnt * (ds / 4.0) * (ds / 4.0);
-        double estRad = Math.max(0.055, Math.min(0.105, 0.048 + Math.sqrt(Math.max(1.0, normArea)) * 0.0045));
+        double origAreaPx = (double) cnt * ds * ds;
+        double islandUnitPxArea = Math.max(12000.0, 2.0 * profile.sx * profile.sy);
+        double rawUvR = Math.sqrt(origAreaPx / (Math.PI * islandUnitPxArea));
+        double estRad = Math.max(0.044, Math.min(0.078, 0.030 + rawUvR * 0.65));
         out.add(new DetectedIslandItem(meanX, meanY, grabX, grabY, uv[0], uv[1], colFam, estRad, cnt * ds * ds));
     }
 

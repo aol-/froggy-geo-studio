@@ -630,6 +630,82 @@ public final class OptimizerSelfTest {
                 + String.format("%.0f>%.0f", tall.grabY, tall.screenY) + ", empty-turf snap=" + String.format("%.0fpx", snapDist) + ")");
     }
 
+    private static void testSaturated220AllPlacedItemsNeverThrows() {
+        int fullW = 1344, fullH = 2992, ds = 2;
+        int dsW = fullW / ds, dsH = fullH / ds;
+        FroggyCore.IslandProfile baseQhd = FroggyCore.buildDeviceProfile(fullW, fullH);
+        FroggyCore.IslandProfile qhdProf = baseQhd.withBounds(672.0, 1280.0, 448.0, 610.0);
+
+        // 1. Verify 64x64px QHD+ island item blob gets resolution-normalized estRad <= 0.072 (not 0.105!)
+        int[] dsFrame = new int[dsW * dsH];
+        Arrays.fill(dsFrame, 0xFF3E7FA5);
+        for (int dy = 0; dy < dsH; dy++) {
+            double sy = dy * ds;
+            if (sy >= qhdProf.bottomDrawerY) continue;
+            int row = dy * dsW;
+            for (int dx = 0; dx < dsW; dx++) {
+                double[] uv = qhdProf.screenToIsland(dx * ds, sy);
+                if (qhdProf.superellipseNorm(uv[0], uv[1]) <= qhdProf.islandRadius) {
+                    dsFrame[row + dx] = 0xFF5FA658;
+                }
+            }
+        }
+        double[] itemSc = qhdProf.islandToScreen(0.30, 0.25);
+        drawDisc(dsFrame, dsW, dsH, itemSc[0] / ds, itemSc[1] / ds, 16.0, 0xFFFFD54F);
+        List<FroggyCore.DetectedIslandItem> qhdBlobs =
+                FroggyCore.detectPlacedIslandBlobsDownsampled(dsFrame, dsW, dsH, ds, qhdProf, 250);
+        assertTrue(qhdBlobs.size() == 1, "Expected 1 QHD+ blob, got " + qhdBlobs.size());
+        assertTrue(qhdBlobs.get(0).footprintRadius <= 0.072,
+                "Expected resolution-normalized QHD+ estRad <= 0.072, got " + qhdBlobs.get(0).footprintRadius);
+
+        // 2. Construct 220 simultaneously placed items with extreme pre-fix r=0.105 clumped tightly with overlaps
+        List<FroggyCore.PlacedItem> items = new ArrayList<>(220);
+        String[] cats = new String[] { "day_flora", "nocturnal_flora", "statue", "structure", "tree", "recreation" };
+        String[] cols = new String[] { "ivory", "gold", "violet", "cyan", "emerald", "crimson", "amber" };
+        for (int i = 0; i < 220; i++) {
+            int row = i / 15;
+            int col = i % 15;
+            double u = -0.45 + (col / 14.0) * 0.90;
+            double v = -0.45 + (row / 14.0) * 0.90;
+            if (!qhdProf.isValidSpot(u, v, 0.02, 0.005)) {
+                double[] cl = qhdProf.clampToIsland(0.28 + (i % 7) * 0.03, 0.25 + ((i / 7) % 7) * 0.03, 0.02, 0.005);
+                u = cl[0];
+                v = cl[1];
+            }
+            FroggyCore.ItemSpec spec = new FroggyCore.ItemSpec(
+                    "sat_" + i, "Saturated Item " + i, cats[i % cats.length],
+                    (i % 2 == 0) ? "day" : "night", 0.105, (i % 3), cols[i % cols.length], true
+            );
+            items.add(new FroggyCore.PlacedItem("sat_uid_" + i, spec, true, u, v));
+        }
+
+        for (String pattern : FroggyCore.PATTERNS) {
+            long t0 = System.nanoTime();
+            FroggyCore.OptimizationPlan plan = FroggyCore.optimizeLayout(items, pattern, qhdProf, 6, "island");
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertTrue(plan.seedsReverted == 0, pattern + " reverted seeds at N=220!");
+            assertTrue(plan.finalTargetsIsland.size() == 220, pattern + " target count != 220");
+            for (int i = 0; i < 220; i++) {
+                double u = plan.finalTargetsIsland.get(i)[0];
+                double v = plan.finalTargetsIsland.get(i)[1];
+                double ri = plan.finalRadii.get(i);
+                assertTrue(qhdProf.isInsideIsland(u, v, ri, 0.002), pattern + " N=220 escaped island");
+                assertTrue(qhdProf.houseClearance(u, v, ri) >= -0.001, pattern + " N=220 clipped House");
+                assertTrue(qhdProf.stashClearance(u, v, ri) >= -0.001, pattern + " N=220 clipped Stash");
+                for (int j = i + 1; j < 220; j++) {
+                    double d = Math.hypot(u - plan.finalTargetsIsland.get(j)[0], v - plan.finalTargetsIsland.get(j)[1]);
+                    double minD = ri + plan.finalRadii.get(j) - 0.0015;
+                    assertTrue(d >= minD, pattern + " N=220 pairwise overlap d=" + d + " < " + minD);
+                }
+            }
+            assertTrue(elapsedMs < 2500L, pattern + " N=220 too slow: " + elapsedMs + "ms");
+        }
+
+        passed++;
+        System.out.println("[PASS] testSaturated220AllPlacedItemsNeverThrows (QHD+ estRad="
+                + String.format("%.4f", qhdBlobs.get(0).footprintRadius) + ", 220 all-placed r=0.105 clumped items x 7 patterns = 0 throws, 0 overlaps!)");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -640,6 +716,7 @@ public final class OptimizerSelfTest {
         testDrawerOpenAndRegionDiff();
         testHighDensity140ItemsAllPatternsAndVision();
         testLoadedIslandClosedDrawerBaseGrabAndEmptyTurf();
+        testSaturated220AllPlacedItemsNeverThrows();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

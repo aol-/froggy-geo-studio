@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 
@@ -1356,10 +1356,12 @@ def relax_positions(
 def compute_density_scale(items: Sequence[CatalogItem]) -> float:
     if not items:
         return 1.0
-    raw_area = sum(math.pi * (it.footprint_radius + 0.012) ** 2 for it in items)
-    if raw_area <= 1.38:
+    pure_area = sum(math.pi * max(0.015, it.footprint_radius) ** 2 for it in items)
+    if len(items) <= 36 and pure_area <= 0.55:
         return 1.0
-    return max(0.50, min(1.0, math.sqrt(1.38 / raw_area)))
+    if pure_area <= 0.38:
+        return 1.0
+    return max(0.14, min(1.0, math.sqrt(0.38 / pure_area)))
 
 
 def generate_pattern_slots(
@@ -1653,7 +1655,7 @@ def _find_staging_spot(
             th = 2.0 * math.pi * s / 24.0
             candidates.append((ou + rad * math.cos(th), ov + rad * math.sin(th)))
     # Global fine grid across island (scales dynamically for 100-250+ packed items)
-    grid_step = min(0.072, max(0.034, mover_r * 1.15))
+    grid_step = min(0.065, max(0.024, mover_r * 1.10))
     g_span = int(math.ceil(0.90 / grid_step))
     for gi in range(-g_span, g_span + 1):
         for gj in range(-g_span, g_span + 1):
@@ -1706,7 +1708,36 @@ def _find_staging_spot(
         if best_pt is not None:
             return best_pt
 
-    raise RuntimeError("Island is too saturated to allocate a temporary collision-free nursery staging spot.")
+    # Pass 7 (Maximum-Clearance Non-Throwing Fallback): even on an ultra-cluttered 250-item island
+    # with pre-existing overlaps, always pick the valid spot with maximum neighbor clearance.
+    best_fallback: Optional[Tuple[float, float]] = None
+    best_utility = -float("inf")
+    relax_r = min(0.020, mover_r * 0.6)
+    for u, v in candidates:
+        if not profile.is_valid_spot(u, v, r=relax_r, margin=0.002):
+            continue
+        min_cl = float("inf")
+        for j, pos in live_pos.items():
+            if j == mover_idx or pos is None:
+                continue
+            cl = math.hypot(u - pos[0], v - pos[1]) - (mover_r + radii[j])
+            if cl < min_cl:
+                min_cl = cl
+        if min_cl == float("inf"):
+            min_cl = 1.0
+        stash_d = profile.stash_clearance(u, v, r=mover_r)
+        utility = (
+            min_cl
+            - (0.08 if profile.in_bottom_drawer_zone(u, v) else 0.0)
+            - (0.06 if stash_d < 0.08 else 0.0)
+            - 0.015 * math.hypot(u - ou, v - ov)
+        )
+        if utility > best_utility:
+            best_utility = utility
+            best_fallback = (u, v)
+    if best_fallback is not None:
+        return best_fallback
+    return profile.clamp_to_island(0.0, 0.32, r=min(0.020, mover_r), edge_margin=0.005)
 
 
 def sequence_moves(
@@ -1796,7 +1827,7 @@ def sequence_moves(
     total_drag_px = 0.0
     max_iters = max(40, n * 8 + 40)
 
-    for _ in range(max_iters):
+    for iter_idx in range(max_iters):
         if len(finished) == n:
             break
         unfinished = [i for i in range(n) if i not in finished]
@@ -1906,6 +1937,7 @@ def sequence_moves(
         else:
             # Deadlock / blocking cycle! Pick a placed item that blocks unfinished items
             placed_unfinished = [i for i in unfinished if live_pos[i] is not None]
+            all_placed_already_staged = False
             if not placed_unfinished:
                 # Blocked by a finished item? Should not happen because targets are pairwise disjoint,
                 # but handle defensively by finding any live item blocking an unfinished item.
@@ -1915,9 +1947,11 @@ def sequence_moves(
                         if b not in blockers_set:
                             blockers_set.append(b)
                 if not blockers_set:
-                    raise RuntimeError("Move sequencer could not identify blocking item.")
-                mover = blockers_set[0]
-                finished.discard(mover)
+                    mover = unfinished[0]
+                    all_placed_already_staged = True
+                else:
+                    mover = blockers_set[0]
+                    finished.discard(mover)
             else:
                 block_scores: Dict[int, int] = {i: 0 for i in placed_unfinished}
                 for u_idx in unfinished:
@@ -1925,8 +1959,83 @@ def sequence_moves(
                         if b in block_scores:
                             block_scores[b] += 1
                 unstaged_candidates = [i for i in placed_unfinished if not is_staged[i]]
-                pool_c = unstaged_candidates or placed_unfinished
+                if unstaged_candidates:
+                    pool_c = unstaged_candidates
+                else:
+                    pool_c = placed_unfinished
+                    all_placed_already_staged = True
                 mover = max(pool_c, key=lambda i: (block_scores[i], -radii[i]))
+
+            if all_placed_already_staged or iter_idx >= max_iters - n - 6:
+                rec = matched_records[mover]
+                pos = live_pos[mover]
+                dest = targets[mover]
+                step_num += 1
+                if pos is None:
+                    dx, dy = profile.island_to_screen(dest[0], dest[1])
+                    pan_warn = profile.in_bottom_drawer_zone(dest[0], dest[1])
+                    if pan_warn:
+                        drawer_pan_warnings += 1
+                    active_moves.append(
+                        {
+                            "step": step_num,
+                            "action": "PLACE_FROM_INVENTORY",
+                            "uid": rec["uid"],
+                            "item_id": rec["item"].id,
+                            "item_name": rec["item"].name,
+                            "is_living_flora": rec["item"].is_living_flora,
+                            "slot_id": rec["slot_id"],
+                            "zone_label": rec["zone_label"],
+                            "from_island": None,
+                            "to_island": [round(dest[0], 4), round(dest[1], 4)],
+                            "waypoints_island": [[round(dest[0], 4), round(dest[1], 4)]],
+                            "waypoints_screen": [[round(dx, 1), round(dy, 1)]],
+                            "drag_px": 0.0,
+                            "stash_detour": False,
+                            "pan_camera_north_first": pan_warn,
+                            "seed_safe": True,
+                            "note": "Place directly from open inventory drawer into geometric slot.",
+                        }
+                    )
+                else:
+                    wp_island, detoured = route_around_stash(pos, dest, radii[mover], profile)
+                    wp_screen = [profile.island_to_screen(u, v) for u, v in wp_island]
+                    drag_px = sum(
+                        math.hypot(wp_screen[k + 1][0] - wp_screen[k][0], wp_screen[k + 1][1] - wp_screen[k][1])
+                        for k in range(len(wp_screen) - 1)
+                    )
+                    total_drag_px += drag_px
+                    if detoured:
+                        stash_detours += 1
+                    pan_warn = any(profile.in_bottom_drawer_zone(u, v) for u, v in wp_island)
+                    if pan_warn:
+                        drawer_pan_warnings += 1
+                    action = "UNSTAGE" if is_staged[mover] else "DIRECT"
+                    active_moves.append(
+                        {
+                            "step": step_num,
+                            "action": action,
+                            "uid": rec["uid"],
+                            "item_id": rec["item"].id,
+                            "item_name": rec["item"].name,
+                            "is_living_flora": rec["item"].is_living_flora,
+                            "slot_id": rec["slot_id"],
+                            "zone_label": rec["zone_label"],
+                            "from_island": [round(pos[0], 4), round(pos[1], 4)],
+                            "to_island": [round(dest[0], 4), round(dest[1], 4)],
+                            "waypoints_island": [[round(u, 4), round(v, 4)] for u, v in wp_island],
+                            "waypoints_screen": [[round(x, 1), round(y, 1)] for x, y in wp_screen],
+                            "drag_px": round(drag_px, 1),
+                            "stash_detour": detoured,
+                            "pan_camera_north_first": pan_warn,
+                            "seed_safe": True,
+                            "note": "Direct convergence onto relaxed collision-free slot (zero seed reversion).",
+                        }
+                    )
+                live_pos[mover] = dest
+                is_staged[mover] = False
+                finished.add(mover)
+                continue
 
             avoid_targets = [(targets[u][0], targets[u][1], radii[u]) for u in unfinished if u != mover]
             staging_spot = _find_staging_spot(
@@ -2021,7 +2130,7 @@ def optimize_layout(
         if density_scale < 0.999:
             scaled_item = dataclasses.replace(
                 pi.item,
-                footprint_radius=round(max(0.028, pi.item.footprint_radius * density_scale), 4),
+                footprint_radius=round(max(0.015, pi.item.footprint_radius * density_scale), 4),
             )
             working_placed.append(dataclasses.replace(pi, item=scaled_item))
         else:

@@ -1461,8 +1461,11 @@ class FroggyVisionScanner:
             avg_g = sum(valid_mask[p][1] for p in comp) / len(comp)
             avg_b = sum(valid_mask[p][2] for p in comp) / len(comp)
             col_fam = classify_rgb_family(avg_r, avg_g, avg_b)
-            # Estimate footprint radius from blob pixel area
-            est_rad = max(0.055, min(0.105, 0.048 + math.sqrt(len(comp)) * 0.0045))
+            # Resolution-normalized footprint radius from island-scaled blob pixel area
+            orig_area_px = float(len(comp) * ds * ds)
+            island_unit_px_area = max(12000.0, 2.0 * profile.sx * profile.sy)
+            raw_uv_r = math.sqrt(orig_area_px / (math.pi * island_unit_px_area))
+            est_rad = max(0.044, min(0.078, 0.030 + raw_uv_r * 0.65))
             blobs.append(
                 DetectedIslandItem(
                     screen_x=round(mean_x, 1),

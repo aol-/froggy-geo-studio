@@ -4,13 +4,13 @@
 
 ---
 
-## Easiest Option: 1-Tap Native Pixel App (`v2.4.0` APK — Recommended!)
+## Easiest Option: 1-Tap Native Pixel App (`v2.4.1` APK — Recommended!)
 
 **Zero Android Terminal commands. Zero Wireless Debugging. Zero ports, IPs, Split Screen, or QR codes.**
 
-1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.4.0.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.4.0.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
+1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.4.1.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.4.1.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
 2. Open **Froggy Geo Studio**, tap **`⚡ Prevent 1-Min Auto-Disable`** (1-tap Unrestricted Battery popup), and complete the guided **3-button one-time Accessibility setup** right inside the app (leave *Shortcut* OFF so Android's dot doesn't toggle it off).
-3. Pick any of the **7 geometric patterns** (`Concentric Mandala`, `Golden Fibonacci Spiral`, `Hexagonal Honeycomb`, `French Courtyard Diamond`, `Star & Polar Rose`, `Nested Heart`, or `4-Quadrant Themed Zones`) — **supports 100–250+ items** with stationary-camera closed-loop checkpoints, isometric base-foot grabbing, visibly-empty turf snapping, and safe non-Back-gesture margins!
+3. Pick any of the **7 geometric patterns** (`Concentric Mandala`, `Golden Fibonacci Spiral`, `Hexagonal Honeycomb`, `French Courtyard Diamond`, `Star & Polar Rose`, `Nested Heart`, or `4-Quadrant Themed Zones`) — **supports 100–250+ all-placed items on QHD+ islands** with resolution-normalized footprint sizing, Minkowski-safe packing slack, non-throwing nursery staging, stationary-camera closed-loop checkpoints, and safe non-Back-gesture margins!
 4. Tap **`▶ AUTO-OPEN FROGGY'S WORLD & ORGANIZE MY ITEMS`**. A live **Floating HUD Bar** appears at the top of *Froggy's World*, auto-calibrates your full-screen island bounds from the placement grid, keeps your screen awake while organizing, and releases stay-awake automatically when done.
 5. **Instant Emergency Stop:** Tap **`■ Stop`** on the floating bar, swipe Home anytime, or tap **`STOP`** in your notification bar. 100% offline on-device with zero network permissions.
 
@@ -40,11 +40,11 @@ The self-contained zero-sudo script caches portable OpenJDK 17 + Android SDK 34 
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.4.0`)
+### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.4.1`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.4.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
+curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.4.1.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
 ```
 
 1. Tap the top-right **Port Control** icon in Terminal to allow port **`8765`**.

@@ -767,6 +767,46 @@ class TestStudioLiveHttpApi(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_saturated_220_all_placed_clumped_items_never_throws(self) -> None:
+        prof = fgs.build_device_profile(resolution="1344x2992")
+        cats = ("day_flora", "nocturnal_flora", "statue", "structure", "tree", "recreation")
+        cols = ("ivory", "gold", "violet", "cyan", "emerald", "crimson", "amber")
+        placed_items = []
+        for i in range(220):
+            row, col = divmod(i, 15)
+            u = -0.45 + (col / 14.0) * 0.90
+            v = -0.45 + (row / 14.0) * 0.90
+            if not prof.is_valid_spot(u, v, r=0.02, margin=0.005):
+                u, v = prof.clamp_to_island(0.28 + (i % 7) * 0.03, 0.25 + ((i // 7) % 7) * 0.03, r=0.02, edge_margin=0.005)
+            spec = fgs.CatalogItem(
+                id=f"sat_{i}",
+                name=f"Saturated Item {i}",
+                aliases=[],
+                category=cats[i % len(cats)],
+                weather_pool="day" if i % 2 == 0 else "night",
+                token_cost=10,
+                footprint_radius=0.105,
+                height_tier=i % 3,
+                color_family=cols[i % len(cols)],
+                is_living_flora=True,
+                glyph="*",
+            )
+            placed_items.append(fgs.PlacedItem(uid=f"sat_uid_{i}", item=spec, placed=True, u=u, v=v))
+
+        for pattern in ("concentric", "heart"):
+            plan = fgs.optimize_layout(placed_items, pattern=pattern, profile=prof, symmetry=6, plane="island")
+            self.assertEqual(plan["metrics"]["seeds_reverted"], 0)
+            placements = plan["placements"]
+            self.assertEqual(len(placements), 220)
+            for i in range(220):
+                ui, vi = placements[i]["target_island"]
+                ri = placements[i]["footprint_radius"]
+                for j in range(i + 1, 220):
+                    uj, vj = placements[j]["target_island"]
+                    rj = placements[j]["footprint_radius"]
+                    d = math.hypot(ui - uj, vi - vj)
+                    self.assertGreaterEqual(d, ri + rj - 0.002)
+
 
 if __name__ == "__main__":
     unittest.main()

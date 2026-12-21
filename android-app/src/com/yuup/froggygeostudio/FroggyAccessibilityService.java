@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.4.0).
+ * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.4.1).
  * - Zero Wireless Debugging, zero ADB, zero QR codes, zero network traffic.
  * - Off-main-thread API 30+ takeScreenshot() at downsample=2 (no main-thread ANR).
  * - Compact TYPE_ACCESSIBILITY_OVERLAY Floating Live HUD with FLAG_KEEP_SCREEN_ON
@@ -264,7 +264,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
 
         mainHandler.post(this::ensureHudAttached);
-        emitStatus("Autopilot Ready", "Accessibility service connected (v2.4.0).");
+        emitStatus("Autopilot Ready", "Accessibility service connected (v2.4.1).");
     }
 
     @Override
@@ -307,6 +307,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
             mainHandler.post(this::detachHud);
         }
         cancelStatusNotification();
+        FroggyKeepAliveService.stopSafely(this);
         if (workerExecutor != null) {
             workerExecutor.shutdownNow();
             workerExecutor = null;
@@ -620,6 +621,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
             } finally {
                 running.set(false);
                 hudHoldVisibleUntilMs = SystemClock.elapsedRealtime() + 60_000L;
+                FroggyKeepAliveService.stopSafely(this);
                 if (wakeLock != null && wakeLock.isHeld()) {
                     try {
                         wakeLock.release();
