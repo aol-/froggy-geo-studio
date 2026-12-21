@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "2.4.1"
+__version__ = "2.4.2"
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 

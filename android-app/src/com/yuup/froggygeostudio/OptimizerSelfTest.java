@@ -706,6 +706,110 @@ public final class OptimizerSelfTest {
                 + String.format("%.4f", qhdBlobs.get(0).footprintRadius) + ", 220 all-placed r=0.105 clumped items x 7 patterns = 0 throws, 0 overlaps!)");
     }
 
+    private static void testClosedGradientIslandWithYellowItemsAndToggleVerification() {
+        int w = 672, h = 1496, ds = 2;
+        int dsW = w / ds, dsH = h / ds;
+        FroggyCore.IslandProfile base = FroggyCore.buildDeviceProfile(w, h);
+        FroggyCore.IslandProfile wide = base.withBounds(w * 0.5, 710.0, 224.0, 355.0);
+
+        // 1. Build realistic CLOSED island with strong vertical sky-to-deep-ocean gradient + 60 yellow items
+        int[] closedFrame = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            double t = (double) y / (h - 1);
+            int or = (int) Math.round(126.0 * (1.0 - t) + 40.0 * t); // 0x7E -> 0x28
+            int og = (int) Math.round(196.0 * (1.0 - t) + 88.0 * t); // 0xC4 -> 0x58
+            int ob = (int) Math.round(235.0 * (1.0 - t) + 128.0 * t); // 0xEB -> 0x80
+            int skyOcean = (0xFF << 24) | (or << 16) | (og << 8) | ob;
+            int row = y * w;
+            for (int x = 0; x < w; x++) {
+                double[] uv = wide.screenToIsland(x, y);
+                if (wide.superellipseNorm(uv[0], uv[1]) <= wide.islandRadius) {
+                    closedFrame[row + x] = 0xFF5FA658;
+                } else {
+                    closedFrame[row + x] = skyOcean;
+                }
+            }
+        }
+        // Paint Mushroom House at (-0.18, -0.18) + 60 bright yellow/gold sunflowers & lanterns spanning >60% W x 40% H
+        double[] hSc = wide.islandToScreen(-0.18, -0.18);
+        drawDisc(closedFrame, w, h, hSc[0], hSc[1], 24.0, 0xFFE53935);
+        int paintedYellow = 0;
+        for (int gi = -5; gi <= 5 && paintedYellow < 60; gi++) {
+            for (int gj = -5; gj <= 5 && paintedYellow < 60; gj++) {
+                double u = gi * 0.145, v = gj * 0.145;
+                if (!wide.isValidSpot(u, v, 0.04, 0.01)) continue;
+                double[] xy = wide.islandToScreen(u, v);
+                if (xy[1] < h * 0.18 || xy[1] > h * 0.84) continue;
+                drawDisc(closedFrame, w, h, xy[0], xy[1], 11.0, (paintedYellow % 2 == 0) ? 0xFFF4D03F : 0xFFFFD54F);
+                paintedYellow++;
+            }
+        }
+        int[] closedDs = FroggyCore.downsampleArgb(closedFrame, w, h, ds);
+
+        assertTrue(!FroggyCore.isInventoryDrawerOpenDownsampled(closedDs, dsW, dsH, ds, base),
+                "Closed island with vertical sky-to-ocean gradient must NOT false-positive as open drawer!");
+        assertTrue(!FroggyCore.hasYellowPlacementGridDownsampled(closedDs, dsW, dsH, ds, base),
+                "Closed island with 60 solid yellow sunflowers/lanterns must NOT false-positive as yellow grid!");
+
+        // 2. Water-ripple / sway noise frame (+/-18 RGB on 8% of pixels) must NOT confirm drawer opened
+        int[] rippleDs = Arrays.copyOf(closedDs, closedDs.length);
+        for (int i = 0; i < rippleDs.length; i += 13) {
+            int c = rippleDs[i];
+            int r = Math.min(255, ((c >> 16) & 0xFF) + 18);
+            int g = Math.max(0, ((c >> 8) & 0xFF) - 18);
+            int b = Math.min(255, (c & 0xFF) + 15);
+            rippleDs[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+        }
+        FroggyCore.DrawerToggleCheck rippleChk = FroggyCore.verifyDrawerOpenedTransitionDownsampled(
+                closedDs, rippleDs, dsW, dsH, ds, base);
+        assertTrue(!rippleChk.opened,
+                "Water-ripple animation noise must NOT confirm drawer opened! chg=" + rippleChk.drawerChangedFrac);
+
+        // 3. Paint open inventory drawer + thin 2px isometric yellow placement grid -> MUST confirm open & detect grid!
+        int[] openFrame = Arrays.copyOf(closedFrame, closedFrame.length);
+        for (double u = -0.82; u <= 0.84; u += 0.14) {
+            double[] a = wide.islandToScreen(u, -0.82);
+            double[] b = wide.islandToScreen(u, 0.82);
+            drawIslandClippedLine(openFrame, w, h, wide, a[0], a[1], b[0], b[1], 2, 0xFFF4D03F);
+            double[] c = wide.islandToScreen(-0.82, u);
+            double[] d = wide.islandToScreen(0.82, u);
+            drawIslandClippedLine(openFrame, w, h, wide, c[0], c[1], d[0], d[1], 2, 0xFFF4D03F);
+        }
+        drawRect(openFrame, w, h, (int) (w * 0.08), (int) base.bottomDrawerY, (int) (w * 0.92), h - 20, 0xFFF2ECE0);
+        int[] openDs = FroggyCore.downsampleArgb(openFrame, w, h, ds);
+
+        FroggyCore.DrawerToggleCheck openChk = FroggyCore.verifyDrawerOpenedTransitionDownsampled(
+                closedDs, openDs, dsW, dsH, ds, base);
+        assertTrue(openChk.opened, "Expected open drawer + yellow grid transition to confirm opened=true");
+        assertTrue(Math.abs(openChk.detectedDrawerTopY - base.bottomDrawerY) <= 10.0,
+                "Expected detectedDrawerTopY near " + base.bottomDrawerY + ", got " + openChk.detectedDrawerTopY);
+        assertTrue(FroggyCore.hasYellowPlacementGridDownsampled(openDs, dsW, dsH, ds, base),
+                "Expected thin 2px yellow placement grid lines to be detected as TRUE");
+
+        // 4. Verify 2D landmark camera-shift tracker recovers a (+84, -56)px pan within +/-4px
+        int shiftFullX = 84, shiftFullY = -56;
+        int shiftDsX = shiftFullX / ds, shiftDsY = shiftFullY / ds;
+        int[] shiftedDs = new int[dsW * dsH];
+        Arrays.fill(shiftedDs, 0xFF3E7FA5);
+        for (int dy = 0; dy < dsH; dy++) {
+            int srcY = dy - shiftDsY;
+            if (srcY < 0 || srcY >= dsH) continue;
+            for (int dx = 0; dx < dsW; dx++) {
+                int srcX = dx - shiftDsX;
+                if (srcX < 0 || srcX >= dsW) continue;
+                shiftedDs[dy * dsW + dx] = openDs[srcY * dsW + srcX];
+            }
+        }
+        double[] estShift = FroggyCore.estimateCameraShiftDownsampled(
+                openDs, shiftedDs, dsW, dsH, ds, hSc[0], hSc[1], 160);
+        assertTrue(Math.abs(estShift[0] - shiftFullX) <= 4.0 && Math.abs(estShift[1] - shiftFullY) <= 4.0,
+                "Expected camera shift (" + shiftFullX + "," + shiftFullY + "), got (" + estShift[0] + "," + estShift[1] + ")");
+
+        passed++;
+        System.out.println("[PASS] testClosedGradientIslandWithYellowItemsAndToggleVerification (closed=false on gradient+60 yellow items, ripple=false, open=true topY="
+                + String.format("%.0f", openChk.detectedDrawerTopY) + ", camShift=(" + String.format("%.0f,%.0f", estShift[0], estShift[1]) + "))");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -717,6 +821,7 @@ public final class OptimizerSelfTest {
         testHighDensity140ItemsAllPatternsAndVision();
         testLoadedIslandClosedDrawerBaseGrabAndEmptyTurf();
         testSaturated220AllPlacedItemsNeverThrows();
+        testClosedGradientIslandWithYellowItemsAndToggleVerification();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

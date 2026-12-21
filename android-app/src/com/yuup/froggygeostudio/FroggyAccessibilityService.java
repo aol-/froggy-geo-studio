@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.4.1).
+ * Native Android AccessibilityService autopilot for Google's Froggy's World (v2.4.2).
  * - Zero Wireless Debugging, zero ADB, zero QR codes, zero network traffic.
  * - Off-main-thread API 30+ takeScreenshot() at downsample=2 (no main-thread ANR).
  * - Compact TYPE_ACCESSIBILITY_OVERLAY Floating Live HUD with FLAG_KEEP_SCREEN_ON
@@ -264,7 +264,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
 
         mainHandler.post(this::ensureHudAttached);
-        emitStatus("Autopilot Ready", "Accessibility service connected (v2.4.1).");
+        emitStatus("Autopilot Ready", "Accessibility service connected (v2.4.2).");
     }
 
     @Override
@@ -799,8 +799,9 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
         checkContinue(true);
 
-        // Step 2: Capture initial frame BEFORE touching grid button to verify whether Editor Mode is open
-        emitStatus("Scanning island...", "Capturing high-res frame (ds=2) to check Editor Mode...");
+        // Step 2: Capture initial frame BEFORE touching box icon — strictly check horizontal UI drawer border
+        // (never use raw yellow pixel count, which false-positives on sunflowers/gold items on closed islands!)
+        emitStatus("Scanning island...", "Capturing high-res frame (ds=2) to check inventory drawer...");
         CapturedFrame frame1 = captureScreenDownsampled(2);
         if (frame1 == null) {
             throw new IllegalStateException("Could not capture screen. Ensure phone is unlocked.");
@@ -809,99 +810,131 @@ public class FroggyAccessibilityService extends AccessibilityService {
         boolean scanIsland = "auto".equals(cfg.mode) || "island".equals(cfg.mode);
         boolean scanDrawer = "auto".equals(cfg.mode) || "drawer".equals(cfg.mode);
 
-        boolean editorAlreadyOpen = isEditorModeOpen(frame1, profile);
+        boolean drawerAlreadyOpen = FroggyCore.isInventoryDrawerOpenDownsampled(
+                frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile);
 
+        CapturedFrame closedFrame = null;
+        CapturedFrame openFrame = null;
         List<FroggyCore.DetectedIslandItem> detectedIsland;
         List<FroggyCore.DetectedDrawerSlot> detectedDrawer;
         CapturedFrame lastDrawerFrame;
 
-        if (!editorAlreadyOpen) {
-            // Differential toggle detection (proven in v2.1.0): tap once, confirm bottom drawer opened
-            // via meanRegionDiff > 12.0 OR UI panel detection so we never double-tap it back closed
-            // or falsely abort on Dark Mode / floating rounded drawers!
+        if (!drawerAlreadyOpen) {
             List<double[]> editCandidates = buildEditButtonCandidates(frame1, profile, w, h);
-            double[] cand0 = editCandidates.get(0);
-            emitStatus("Opening inventory...",
-                    String.format(Locale.US, "Tapping bottom-left box icon at (%.0f, %.0f)...", cand0[0], cand0[1]));
-            tapSync((float) cand0[0], (float) cand0[1], w, h);
-            sleepSafe(1450L, true);
+            int maxTries = Math.min(5, editCandidates.size());
+            CapturedFrame beforeTap = frame1;
+            double actualDrawerTopY = profile.bottomDrawerY;
+            boolean confirmedOpen = false;
 
-            CapturedFrame frame2 = captureScreenDownsampled(2);
-            if (frame2 == null) frame2 = frame1;
-            double diff1 = FroggyCore.meanRegionDiffDownsampled(
-                    frame1.dsArgb, frame2.dsArgb, frame1.dsW, frame1.dsH, 0.12, 0.74, 0.88, 0.91);
-            boolean opened = diff1 > 12.0 || isEditorModeOpen(frame2, profile);
+            for (int t = 0; t < maxTries; t++) {
+                checkContinue(true);
+                double[] cand = editCandidates.get(t);
+                emitStatus("Opening inventory (" + (t + 1) + "/" + maxTries + ")...",
+                        String.format(Locale.US, "Tapping bottom-left box icon #%d at (%.0f, %.0f)...",
+                                t + 1, cand[0], cand[1]));
+                tapSync((float) cand[0], (float) cand[1], w, h);
+                sleepSafe(1500L, true);
 
-            if (!opened && editCandidates.size() > 1) {
-                double[] cand1 = editCandidates.get(1);
-                emitStatus("Retrying box icon...",
-                        String.format(Locale.US, "Trying alternate box position at (%.0f, %.0f) (diff1=%.1f)...",
-                                cand1[0], cand1[1], diff1));
-                tapSync((float) cand1[0], (float) cand1[1], w, h);
-                sleepSafe(1400L, true);
-                CapturedFrame retryFrame = captureScreenDownsampled(2);
-                if (retryFrame != null) {
-                    double diff2 = FroggyCore.meanRegionDiffDownsampled(
-                            frame1.dsArgb, retryFrame.dsArgb, frame1.dsW, frame1.dsH, 0.12, 0.74, 0.88, 0.91);
-                    if (diff2 > diff1 || isEditorModeOpen(retryFrame, profile)) {
-                        frame2 = retryFrame;
+                CapturedFrame afterTap = captureScreenDownsampled(2);
+                if (afterTap == null) continue;
+
+                FroggyCore.DrawerToggleCheck chk = FroggyCore.verifyDrawerOpenedTransitionDownsampled(
+                        beforeTap.dsArgb, afterTap.dsArgb, beforeTap.dsW, beforeTap.dsH, beforeTap.downsample, profile);
+                emitStatus("Checking grid...",
+                        String.format(Locale.US, "Box tap #%d (%.0f,%.0f): chg=%.0f%% diff=%.1f +Y=%d -Y=%d topY=%.0f",
+                                t + 1, cand[0], cand[1], chk.drawerChangedFrac * 100.0, chk.drawerMeanDiff,
+                                chk.newYellowPixels, chk.lostYellowPixels, chk.detectedDrawerTopY));
+
+                if (chk.accidentallyClosed) {
+                    emitStatus("Re-opening inventory...",
+                            "Detected accidental toggle-close — re-tapping same box icon...");
+                    tapSync((float) cand[0], (float) cand[1], w, h);
+                    sleepSafe(1500L, true);
+                    CapturedFrame reopen = captureScreenDownsampled(2);
+                    if (reopen != null) {
+                        chk = FroggyCore.verifyDrawerOpenedTransitionDownsampled(
+                                afterTap.dsArgb, reopen.dsArgb, afterTap.dsW, afterTap.dsH, afterTap.downsample, profile);
+                        beforeTap = afterTap;
+                        afterTap = reopen;
                     }
+                }
+
+                if (chk.opened) {
+                    closedFrame = beforeTap;
+                    openFrame = afterTap;
+                    actualDrawerTopY = chk.detectedDrawerTopY;
+                    confirmedOpen = true;
+                    emitStatus("Inventory open!",
+                            String.format(Locale.US, "Inventory & grid confirmed open at (%.0f, %.0f) drawerTopY=%.0f",
+                                    cand[0], cand[1], actualDrawerTopY));
+                    break;
                 }
             }
 
-            // Auto-calibrate stationary visible island bounds from yellow grid OR island landmass silhouette
-            double baseSy = profile.sy;
-            profile = FroggyCore.autoCalibrateIslandBoundsDownsampled(
-                    frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile);
-            if (profile.sy <= baseSy * 1.15) {
-                profile = FroggyCore.autoCalibrateIslandBoundsDownsampled(
-                        frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile);
+            if (!confirmedOpen || openFrame == null) {
+                throw new SafetyStopException(
+                        "Could not open bottom-left inventory box — open grid manually & tap ▶ Run.");
             }
+
+            profile = profile.withDrawerTopY(actualDrawerTopY);
+            profile = FroggyCore.calibrateFromGridDiffDownsampled(
+                    closedFrame.dsArgb, openFrame.dsArgb, openFrame.dsW, openFrame.dsH, openFrame.downsample, profile);
             double[] houseUv = FroggyCore.detectMushroomHouseDownsampled(
-                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile);
-            if (houseUv == null) {
+                    openFrame.dsArgb, openFrame.dsW, openFrame.dsH, openFrame.downsample, profile);
+            if (houseUv == null && closedFrame != null) {
                 houseUv = FroggyCore.detectMushroomHouseDownsampled(
-                        frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile);
+                        closedFrame.dsArgb, closedFrame.dsW, closedFrame.dsH, closedFrame.downsample, profile);
             }
             if (houseUv != null) {
                 profile.house = new FroggyCore.CircleObstacle(houseUv[0], houseUv[1], profile.house.r, profile.house.buffer);
                 emitStatus("Calibrated House",
-                        String.format(Locale.US, "Calibrated stationary playfield (sx=%.0f, sy=%.0f) & House (%.2f, %.2f)",
-                                profile.sx, profile.sy, profile.house.u, profile.house.v));
+                        String.format(Locale.US, "Calibrated open-grid playfield (sx=%.0f, sy=%.0f, drawerY=%.0f) & House (%.2f, %.2f)",
+                                profile.sx, profile.sy, profile.bottomDrawerY, profile.house.u, profile.house.v));
             }
 
-            // Detect placed island ornamentals on clean grid-free frame1
+            // Scan island items & drawer cards directly on the live OPEN Edit-Mode frame so grab coordinates
+            // match the exact post-drawer camera viewport and skip items covered by the open drawer!
             detectedIsland = scanIsland
                     ? FroggyCore.detectPlacedIslandBlobsDownsampled(
-                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, 250)
+                    openFrame.dsArgb, openFrame.dsW, openFrame.dsH, openFrame.downsample, profile, 250)
                     : Collections.emptyList();
-
-            lastDrawerFrame = frame2;
+            lastDrawerFrame = openFrame;
             detectedDrawer = scanDrawer
                     ? FroggyCore.detectDrawerSlotsDownsampled(
-                    frame2.dsArgb, frame2.dsW, frame2.dsH, frame2.downsample, profile, 5)
+                    openFrame.dsArgb, openFrame.dsW, openFrame.dsH, openFrame.downsample, profile, 5)
                     : Collections.emptyList();
         } else {
-            // Editor Mode (yellow grid / drawer) is ALREADY open — do NOT tap box icon (which would close it)!
-            emitStatus("Editor grid open", "Inventory drawer confirmed open — calibrating playfield & scanning...");
+            // Inventory drawer confirmed genuinely open via crisp horizontal UI border + non-ocean tray!
+            openFrame = frame1;
+            int hRow = FroggyCore.findHorizontalDrawerTopRowDownsampled(
+                    openFrame.dsArgb, openFrame.dsW, openFrame.dsH, openFrame.downsample, profile);
+            if (hRow > 0) {
+                profile = profile.withDrawerTopY(hRow * openFrame.downsample);
+            }
+            emitStatus("Inventory open", "Inventory drawer confirmed open — calibrating playfield & scanning...");
             FroggyCore.VisionScanResult openScan = FroggyCore.scanDownsampledArgb(
-                    frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile, scanIsland, scanDrawer);
+                    openFrame.dsArgb, openFrame.dsW, openFrame.dsH, openFrame.downsample, profile, scanIsland, scanDrawer);
             profile = openScan.calibratedProfile;
             detectedIsland = openScan.islandItems;
             detectedDrawer = openScan.drawerSlots;
-            lastDrawerFrame = frame1;
+            lastDrawerFrame = openFrame;
             if (openScan.houseCalibrated) {
                 emitStatus("Calibrated House",
-                        String.format(Locale.US, "Calibrated stationary playfield (sx=%.0f, sy=%.0f) & House (%.2f, %.2f)",
-                                profile.sx, profile.sy, profile.house.u, profile.house.v));
+                        String.format(Locale.US, "Calibrated open-grid playfield (sx=%.0f, sy=%.0f, drawerY=%.0f) & House (%.2f, %.2f)",
+                                profile.sx, profile.sy, profile.bottomDrawerY, profile.house.u, profile.house.v));
             }
         }
 
-        // Hard screen-edge safety insets (100% clear of Android Back-gesture edges, top Close bar, & seed-reverting drawer)
-        double safeLeftX = Math.max(118.0, w * 0.088);
-        double safeRightX = Math.min(w - 118.0, w * 0.912);
-        double safeTopY = Math.max(profile.topHeaderY + 52.0, h * 0.142);
-        double safeBottomY = profile.bottomDrawerY - 54.0;
+        // Exact unclamped touch bounds for grabbing items vs conservative safe drop margins
+        double grabMinX = Math.max(54.0, w * 0.042);
+        double grabMaxX = w - grabMinX;
+        double grabMinY = Math.max(118.0, profile.topHeaderY + 16.0);
+        double grabMaxY = profile.bottomDrawerY - 18.0;
+
+        double safeLeftX = Math.max(96.0, w * 0.072);
+        double safeRightX = Math.min(w - 96.0, w * 0.928);
+        double safeTopY = Math.max(profile.topHeaderY + 42.0, h * 0.135);
+        double safeBottomY = profile.bottomDrawerY - 46.0;
 
         emitStatus("Found " + detectedIsland.size() + " island + " + detectedDrawer.size() + " drawer",
                 "Vision scan: " + detectedIsland.size() + " placed island item(s), "
@@ -947,21 +980,29 @@ public class FroggyAccessibilityService extends AccessibilityService {
         emitStatus("Moving " + plan.moves.size() + " items", planSummary);
         postStatusNotification("Organizing Froggy's World", planSummary + " Swipe Home or tap STOP to cancel.", true);
 
-        // Reference state for passive camera-drift compensation & empty-turf snapping
-        CapturedFrame latestFrame = lastDrawerFrame;
+        // Reference state for 2D landmark camera-drift tracking & empty-turf snapping
+        CapturedFrame latestFrame = openFrame;
         int[] turfRgb = FroggyCore.estimateIslandTurfRgbDownsampled(
                 latestFrame.dsArgb, latestFrame.dsW, latestFrame.dsH, latestFrame.downsample, profile);
         double[] refHouseUv = FroggyCore.detectMushroomHouseDownsampled(
                 latestFrame.dsArgb, latestFrame.dsW, latestFrame.dsH, latestFrame.downsample, profile);
         double[] refHouseScreen = refHouseUv != null ? profile.islandToScreen(refHouseUv[0], refHouseUv[1]) : null;
+        double refLandX = refHouseScreen != null
+                ? clampRange(refHouseScreen[0], w * 0.22, w * 0.78)
+                : clampRange(profile.cx, w * 0.22, w * 0.78);
+        double refLandY = refHouseScreen != null
+                ? clampRange(refHouseScreen[1], h * 0.22, Math.min(h * 0.64, profile.bottomDrawerY - 120.0))
+                : clampRange(profile.cy, h * 0.22, Math.min(h * 0.64, profile.bottomDrawerY - 120.0));
         double camShiftX = 0.0;
         double camShiftY = 0.0;
         List<double[]> placedTargetsScreen = new ArrayList<>();
 
-        // Step 5: Execute stationary-camera Phase 1 drags with lightweight drift checkpoints
+        // Step 5: Execute stationary-camera Phase 1 drags with early & frequent closed-loop drift checkpoints
         int executed = 0;
+        int skippedEdge = 0;
         int drawerPlacedCount = 0;
         int drawerPageIdx = 0;
+        long activeHoldMs = 310L;
         long interMoveSleepMs = 280L;
         List<FroggyCore.DetectedDrawerSlot> currentDrawerSlots = new ArrayList<>(detectedDrawer.subList(0, page1DrawerTake));
 
@@ -974,18 +1015,20 @@ public class FroggyAccessibilityService extends AccessibilityService {
             emitStatus(progressText, logDetail + (mv.stashDetour ? " (Stash detour)" : ""));
             postStatusNotificationThrottled("Froggy Autopilot (" + (idx + 1) + "/" + plan.moves.size() + ")", logDetail, true);
 
+            double lastStartX = 0.0, lastStartY = 0.0, lastEndX = 0.0, lastEndY = 0.0;
+
             if ("PLACE_FROM_INVENTORY".equals(mv.action)) {
                 if (currentDrawerSlots.isEmpty()) continue;
                 FroggyCore.DetectedDrawerSlot card = currentDrawerSlots.remove(currentDrawerSlots.size() - 1);
-                double startX = clampSafeDragX(card.screenX, w);
-                double startY = clampSafeDragY(card.screenY, h);
+                double startX = clampGrabX(card.screenX, w);
+                double startY = clampGrabY(card.screenY, h);
                 double[] targetPx = mv.waypointsScreen.get(mv.waypointsScreen.size() - 1);
                 double[] snappedDest = FroggyCore.findNearestEmptyTurfSpotDownsampled(
                         latestFrame.dsArgb, latestFrame.dsW, latestFrame.dsH, latestFrame.downsample,
                         profile, turfRgb, targetPx[0] + camShiftX, targetPx[1] + camShiftY,
                         placedTargetsScreen, 38.0, safeLeftX, safeRightX, safeTopY, safeBottomY);
                 double[] pullMid = new double[] {
-                        startX,
+                        clampSafeDragX(startX, w),
                         Math.max(safeTopY, Math.min(startY - 180.0, safeBottomY - 60.0))
                 };
                 List<double[]> pathPx = Arrays.asList(
@@ -993,15 +1036,24 @@ public class FroggyAccessibilityService extends AccessibilityService {
                         pullMid,
                         new double[] { snappedDest[0], snappedDest[1] }
                 );
-                holdAndGlideSync(pathPx, w, h);
+                holdAndGlideSync(pathPx, w, h, activeHoldMs);
+                lastStartX = startX;
+                lastStartY = startY;
+                lastEndX = snappedDest[0];
+                lastEndY = snappedDest[1];
                 placedTargetsScreen.add(new double[] { snappedDest[0], snappedDest[1] });
                 executed++;
                 drawerPlacedCount++;
             } else {
                 double[] storedStart = liveGrabScreen.get(mv.uid);
                 double[] rawStart = storedStart != null ? storedStart : mv.waypointsScreen.get(0);
-                double startX = clampRange(rawStart[0] + camShiftX, safeLeftX, safeRightX);
-                double startY = clampRange(rawStart[1] + camShiftY, safeTopY, safeBottomY);
+                double trueStartX = rawStart[0] + camShiftX;
+                double trueStartY = rawStart[1] + camShiftY;
+                // Never clamp startX/startY onto empty turf (touching empty turf pans the camera instead of grabbing!)
+                if (trueStartX < grabMinX || trueStartX > grabMaxX || trueStartY < grabMinY || trueStartY > grabMaxY) {
+                    skippedEdge++;
+                    continue;
+                }
 
                 double[] rawEnd = mv.waypointsScreen.get(mv.waypointsScreen.size() - 1);
                 double endX = clampRange(rawEnd[0] + camShiftX, safeLeftX, safeRightX);
@@ -1016,7 +1068,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
                 }
 
                 List<double[]> pathPx = new ArrayList<>(mv.waypointsScreen.size());
-                pathPx.add(new double[] { startX, startY });
+                pathPx.add(new double[] { trueStartX, trueStartY });
                 for (int k = 1; k < mv.waypointsScreen.size() - 1; k++) {
                     double[] pt = mv.waypointsScreen.get(k);
                     pathPx.add(new double[] {
@@ -1025,7 +1077,11 @@ public class FroggyAccessibilityService extends AccessibilityService {
                     });
                 }
                 pathPx.add(new double[] { endX, endY });
-                holdAndGlideSync(pathPx, w, h);
+                holdAndGlideSync(pathPx, w, h, activeHoldMs);
+                lastStartX = trueStartX;
+                lastStartY = trueStartY;
+                lastEndX = endX;
+                lastEndY = endY;
 
                 liveGrabScreen.put(mv.uid, new double[] { endX - camShiftX, endY - camShiftY });
                 placedTargetsScreen.add(new double[] { endX, endY });
@@ -1034,11 +1090,27 @@ public class FroggyAccessibilityService extends AccessibilityService {
 
             sleepSafe(interMoveSleepMs, true);
 
-            // Lightweight passive Mushroom House camera-drift compensation every 12 moves (never aborts run)
-            if (executed > 0 && executed % 12 == 0 && idx < plan.moves.size() - 1) {
+            // Early & frequent closed-loop 2D landmark camera-drift compensation (Moves #1, #2, #4, and every 6 moves)
+            boolean runCheckpoint = (executed == 1 || executed == 2 || executed == 4 || (executed > 0 && executed % 6 == 0))
+                    && idx < plan.moves.size() - 1;
+            if (runCheckpoint) {
                 CapturedFrame chk = captureScreenDownsampled(2);
                 if (chk != null) {
-                    if (refHouseScreen != null) {
+                    double[] est = FroggyCore.estimateCameraShiftDownsampled(
+                            openFrame.dsArgb, chk.dsArgb, chk.dsW, chk.dsH, chk.downsample, refLandX, refLandY, 300);
+                    boolean updatedShift = false;
+                    if (est[2] < 48.0) {
+                        double drift = Math.hypot(est[0] - camShiftX, est[1] - camShiftY);
+                        if (drift >= 12.0) {
+                            camShiftX = est[0];
+                            camShiftY = est[1];
+                            updatedShift = true;
+                            emitStatus("Re-locked camera",
+                                    String.format(Locale.US, "2D landmark lock compensated drift (dx=%.0f, dy=%.0f, mad=%.1f)",
+                                            camShiftX, camShiftY, est[2]));
+                        }
+                    }
+                    if (!updatedShift && refHouseScreen != null) {
                         double[] curHouseUv = FroggyCore.detectMushroomHouseDownsampled(
                                 chk.dsArgb, chk.dsW, chk.dsH, chk.downsample, profile);
                         if (curHouseUv != null) {
@@ -1046,12 +1118,25 @@ public class FroggyAccessibilityService extends AccessibilityService {
                             double dxCam = curHouse[0] - refHouseScreen[0];
                             double dyCam = curHouse[1] - refHouseScreen[1];
                             double drift = Math.hypot(dxCam - camShiftX, dyCam - camShiftY);
-                            if (drift >= 18.0 && drift <= 180.0) {
+                            if (drift >= 14.0 && drift <= 300.0) {
                                 camShiftX = dxCam;
                                 camShiftY = dyCam;
                                 emitStatus("Re-locked camera",
-                                        String.format(Locale.US, "Auto-compensated camera drift (dx=%.0f, dy=%.0f)", camShiftX, camShiftY));
+                                        String.format(Locale.US, "House lock compensated drift (dx=%.0f, dy=%.0f)",
+                                                camShiftX, camShiftY));
                             }
+                        }
+                    }
+                    if (executed == 1 && activeHoldMs < 430L) {
+                        double sDiff = FroggyCore.meanLocalPatchDiffDownsampled(
+                                latestFrame.dsArgb, chk.dsArgb, chk.dsW, chk.dsH, chk.downsample, lastStartX, lastStartY, 34.0);
+                        double eDiff = FroggyCore.meanLocalPatchDiffDownsampled(
+                                latestFrame.dsArgb, chk.dsArgb, chk.dsW, chk.dsH, chk.downsample, lastEndX, lastEndY, 34.0);
+                        if (sDiff < 14.0 && eDiff < 14.0) {
+                            activeHoldMs = 430L;
+                            emitStatus("Adapting grab hold",
+                                    String.format(Locale.US, "Move #1 local diff low (%.1f/%.1f) — extending hold dwell to 430ms",
+                                            sDiff, eDiff));
                         }
                     }
                     latestFrame = chk;
@@ -1111,14 +1196,14 @@ public class FroggyAccessibilityService extends AccessibilityService {
                     // Pull right-to-left so cards on left don't shift
                     FroggyCore.DetectedDrawerSlot card = waveCards.get(waveCards.size() - 1 - k);
                     double[] target = waveSlots.get(k);
-                    double startX = clampSafeDragX(card.screenX, w);
-                    double startY = clampSafeDragY(card.screenY, h);
+                    double startX = clampGrabX(card.screenX, w);
+                    double startY = clampGrabY(card.screenY, h);
                     double[] snappedDest = FroggyCore.findNearestEmptyTurfSpotDownsampled(
                             latestFrame.dsArgb, latestFrame.dsW, latestFrame.dsH, latestFrame.downsample,
                             profile, turfRgb, target[0] + camShiftX, target[1] + camShiftY,
                             placedTargetsScreen, 38.0, safeLeftX, safeRightX, safeTopY, safeBottomY);
                     double[] pullMid = new double[] {
-                            startX,
+                            clampSafeDragX(startX, w),
                             Math.max(safeTopY, Math.min(startY - 180.0, safeBottomY - 60.0))
                     };
 
@@ -1129,7 +1214,7 @@ public class FroggyAccessibilityService extends AccessibilityService {
                             new double[] { startX, startY },
                             pullMid,
                             new double[] { snappedDest[0], snappedDest[1] }
-                    ), w, h);
+                    ), w, h, activeHoldMs);
                     placedTargetsScreen.add(new double[] { snappedDest[0], snappedDest[1] });
                     double[] uvActual = profile.screenToIsland(snappedDest[0] - camShiftX, snappedDest[1] - camShiftY);
                     occupiedUv.add(new double[] { uvActual[0], uvActual[1] });
@@ -1142,7 +1227,9 @@ public class FroggyAccessibilityService extends AccessibilityService {
         }
 
         String doneMsg = "Completed! Arranged " + executed + " moves (" + detectedIsland.size()
-                + " island + " + drawerPlacedCount + " drawer) into " + cfg.pattern + " (0 seeds reverted).";
+                + " island + " + drawerPlacedCount + " drawer"
+                + (skippedEdge > 0 ? ", " + skippedEdge + " edge skipped" : "")
+                + ") into " + cfg.pattern + " (0 seeds reverted).";
         emitStatus("Done! (" + executed + " moved)", doneMsg);
         postStatusNotification("Froggy's World Organized!", doneMsg, false);
     }
@@ -1151,22 +1238,19 @@ public class FroggyAccessibilityService extends AccessibilityService {
         return Math.max(lo, Math.min(hi, v));
     }
 
-    private static boolean isEditorModeOpen(CapturedFrame f, FroggyCore.IslandProfile profile) {
-        if (f == null) return false;
-        return FroggyCore.isInventoryDrawerOpenDownsampled(f.dsArgb, f.dsW, f.dsH, f.downsample, profile)
-                || FroggyCore.hasYellowPlacementGridDownsampled(f.dsArgb, f.dsW, f.dsH, f.downsample, profile);
-    }
-
     private List<double[]> buildEditButtonCandidates(CapturedFrame frame1, FroggyCore.IslandProfile profile, int w, int h) {
         List<double[]> raw = new ArrayList<>();
         double[] nodeHit = findPlacementGridButtonInTree(w, h);
         if (nodeHit != null) raw.add(nodeHit);
+        // Prioritize proven v2.1.0 Pixel 11 Pro bottom-left box coordinates before heuristic visual clusters
+        raw.add(new double[] { w * 0.110, h * 0.915 });
+        raw.add(new double[] { w * 0.110, h * 0.875 });
         double[] visualHit = FroggyCore.findBottomLeftEditButtonDownsampled(
                 frame1.dsArgb, frame1.dsW, frame1.dsH, frame1.downsample, profile);
         if (visualHit != null) raw.add(visualHit);
-        raw.add(new double[] { w * 0.108, h * 0.908 });
-        raw.add(new double[] { w * 0.108, h * 0.862 });
-        raw.add(new double[] { w * 0.108, h * 0.885 });
+        raw.add(new double[] { w * 0.092, h * 0.895 });
+        raw.add(new double[] { w * 0.132, h * 0.915 });
+        raw.add(new double[] { w * 0.110, h * 0.848 });
 
         List<double[]> dedup = new ArrayList<>();
         for (double[] cand : raw) {
@@ -1504,13 +1588,26 @@ public class FroggyAccessibilityService extends AccessibilityService {
         return (float) Math.max(10.0, Math.min(maxDim - 10.0, v));
     }
 
-    /** Strictly keeps all drag/swipe X coords outside Android's left/right system Back-gesture insets. */
-    private static float clampSafeDragX(double v, int w) {
-        double edge = Math.max(116.0, w * 0.088);
+    /** Strictly keeps starting item-grab X coords outside Android's hardware Back-gesture edge without shifting items. */
+    private static float clampGrabX(double v, int w) {
+        double edge = Math.max(54.0, w * 0.042);
         return (float) Math.max(edge, Math.min(w - edge, v));
     }
 
-    /** Keeps drag/swipe Y coords clear of top status/close bar and bottom Pixel Home-swipe / Quickstep zone. */
+    /** Keeps starting grab Y coords clear of top status bar and Pixel Home swipe bar. */
+    private static float clampGrabY(double v, int h) {
+        double top = Math.max(118.0, h * 0.06);
+        double bot = Math.min(h - 190.0, h * 0.898);
+        return (float) Math.max(top, Math.min(bot, v));
+    }
+
+    /** Strictly keeps drop/swipe X coords well clear of Android's left/right system Back-gesture insets. */
+    private static float clampSafeDragX(double v, int w) {
+        double edge = Math.max(96.0, w * 0.072);
+        return (float) Math.max(edge, Math.min(w - edge, v));
+    }
+
+    /** Keeps drop/swipe Y coords clear of top status/close bar and bottom Pixel Home-swipe / Quickstep zone. */
     private static float clampSafeDragY(double v, int h) {
         double top = Math.max(120.0, h * 0.08);
         double bot = Math.min(h - 220.0, h * 0.895);
@@ -1563,39 +1660,45 @@ public class FroggyAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * Proven v2.1.0 3-stage WebGL drag with guaranteed non-zero inward micro-steps (>= 2.5px):
-     * 1. 260ms micro-dwell grab inside touchSlop.
+     * Proven 3-stage WebGL drag with exact unclamped item touch-down and guaranteed non-zero inward micro-steps:
+     * 1. Adaptive holdMs (310..430ms) micro-dwell grab inside touchSlop.
      * 2. Direct smooth multi-waypoint glide at gentle human speed (580..1150ms).
      * 3. 120ms tile-snap settle & lift.
      */
-    private void holdAndGlideSync(List<double[]> waypointsPx, int w, int h) {
+    private void holdAndGlideSync(List<double[]> waypointsPx, int w, int h, long holdMs) {
         if (waypointsPx == null || waypointsPx.size() < 2) return;
 
-        float x0 = clampSafeDragX(waypointsPx.get(0)[0], w);
-        float y0 = clampSafeDragY(waypointsPx.get(0)[1], h);
+        float x0 = clampGrabX(waypointsPx.get(0)[0], w);
+        float y0 = clampGrabY(waypointsPx.get(0)[1], h);
         float xn = clampSafeDragX(waypointsPx.get(waypointsPx.size() - 1)[0], w);
         float yn = clampSafeDragY(waypointsPx.get(waypointsPx.size() - 1)[1], h);
 
-        float edgeX = (float) Math.max(116.0, w * 0.088);
-        float topY = (float) Math.max(120.0, h * 0.08);
-        float botY = (float) Math.min(h - 220.0, h * 0.895);
+        float grabEdgeX = (float) Math.max(54.0, w * 0.042);
+        float grabTopY = (float) Math.max(118.0, h * 0.06);
+        float grabBotY = (float) Math.min(h - 190.0, h * 0.898);
+
+        float dropEdgeX = (float) Math.max(96.0, w * 0.072);
+        float dropTopY = (float) Math.max(120.0, h * 0.08);
+        float dropBotY = (float) Math.min(h - 220.0, h * 0.895);
 
         // Always step 1.8px strictly inward away from any clamp wall so Stage 1 & 3 are never 0-length
-        float step0X = (x0 + 2.0f <= w - edgeX && (xn >= x0 || x0 - 2.0f < edgeX)) ? 1.8f : -1.8f;
-        float step0Y = (y0 + 2.0f <= botY && (yn >= y0 || y0 - 2.0f < topY)) ? 1.8f : -1.8f;
+        float step0X = (x0 + 2.0f <= w - grabEdgeX && (xn >= x0 || x0 - 2.0f < grabEdgeX)) ? 1.8f : -1.8f;
+        float step0Y = (y0 + 2.0f <= grabBotY && (yn >= y0 || y0 - 2.0f < grabTopY)) ? 1.8f : -1.8f;
         float x0m = x0 + step0X;
         float y0m = y0 + step0Y;
 
-        float stepNX = (xn - 2.0f >= edgeX && (xn >= x0 || xn + 2.0f > w - edgeX)) ? -1.8f : 1.8f;
-        float stepNY = (yn - 2.0f >= topY && (yn >= y0 || yn + 2.0f > botY)) ? -1.8f : 1.8f;
+        float stepNX = (xn - 2.0f >= dropEdgeX && (xn >= x0 || xn + 2.0f > w - dropEdgeX)) ? -1.8f : 1.8f;
+        float stepNY = (yn - 2.0f >= dropTopY && (yn >= y0 || yn + 2.0f > dropBotY)) ? -1.8f : 1.8f;
         float xnm = xn + stepNX;
         float ynm = yn + stepNY;
 
-        // Stage 1: 260ms non-zero micro-dwell grab (well inside 24px touchSlop)
+        long safeHoldMs = Math.max(260L, Math.min(520L, holdMs));
+
+        // Stage 1: Non-zero micro-dwell grab (well inside 24px touchSlop)
         Path holdPath = new Path();
         holdPath.moveTo(x0, y0);
         holdPath.lineTo(x0m, y0m);
-        GestureDescription.StrokeDescription stage1 = new GestureDescription.StrokeDescription(holdPath, 0L, 260L, true);
+        GestureDescription.StrokeDescription stage1 = new GestureDescription.StrokeDescription(holdPath, 0L, safeHoldMs, true);
         if (!dispatchGestureSync(new GestureDescription.Builder().addStroke(stage1).build(), 3000L)) {
             checkContinue(true);
             sleepSafe(200L, true);
@@ -1638,15 +1741,15 @@ public class FroggyAccessibilityService extends AccessibilityService {
 
     private void singleStrokeFallbackDrag(List<double[]> waypointsPx, int w, int h) {
         if (waypointsPx == null || waypointsPx.size() < 2) return;
-        float x0 = clampSafeDragX(waypointsPx.get(0)[0], w);
-        float y0 = clampSafeDragY(waypointsPx.get(0)[1], h);
+        float x0 = clampGrabX(waypointsPx.get(0)[0], w);
+        float y0 = clampGrabY(waypointsPx.get(0)[1], h);
         Path p = new Path();
         p.moveTo(x0, y0);
         // 12 micro-dwell oscillations within +/-1.5px at start to hold-grab inside a single StrokeDescription
         for (int k = 0; k < 12; k++) {
             float ox = (k % 2 == 0) ? 1.5f : -1.5f;
             float oy = (k % 2 == 0) ? 1.5f : -1.5f;
-            p.lineTo(clampSafeDragX(x0 + ox, w), clampSafeDragY(y0 + oy, h));
+            p.lineTo(clampGrabX(x0 + ox, w), clampGrabY(y0 + oy, h));
         }
         for (int i = 1; i < waypointsPx.size(); i++) {
             p.lineTo(clampSafeDragX(waypointsPx.get(i)[0], w), clampSafeDragY(waypointsPx.get(i)[1], h));
