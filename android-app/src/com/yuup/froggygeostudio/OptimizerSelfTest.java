@@ -1013,6 +1013,84 @@ public final class OptimizerSelfTest {
                 + ", warm=" + String.format("%.1fms", p2.solveTimeMs) + ")");
     }
 
+    private static void testBenchmarkEngineAndSymmetryTelemetry() {
+        assertTrue("2.7.0".equals(FroggyCore.ENGINE_VERSION),
+                "Expected FroggyCore.ENGINE_VERSION == 2.7.0, got " + FroggyCore.ENGINE_VERSION);
+
+        FroggyCore.IslandProfile prof = FroggyCore.buildDeviceProfile(1344, 2992);
+        List<FroggyCore.PlacedItem> items = new ArrayList<>();
+        String[] cats = new String[] { "day_flora", "nocturnal_flora", "statue", "structure", "tree" };
+        String[] cols = new String[] { "ivory", "gold", "violet", "cyan", "emerald" };
+        for (int i = 0; i < 20; i++) {
+            double r = (i % 4 == 0) ? 0.080 : 0.058;
+            FroggyCore.ItemSpec spec = new FroggyCore.ItemSpec(
+                    "bench_" + i, "Bench Item " + i, cats[i % cats.length],
+                    (i % 2 == 0) ? "day" : "night", r, i % 3, cols[i % cols.length], true
+            );
+            items.add(new FroggyCore.PlacedItem("buid_" + i, spec, false, 0.0, 0.0));
+        }
+
+        String[] subset = new String[] { "concentric", "hex-lattice", "star-rose" };
+        FroggyCore.BenchmarkSummary summary = FroggyCore.runBenchmark(items, subset, prof, 6, "island", 2, false);
+        assertTrue(summary.allOk, "Expected benchmark summary allOk == true");
+        assertTrue(summary.deterministicAll, "Expected benchmark deterministicAll == true");
+        assertTrue(summary.totalCollisions == 0, "Expected 0 benchmark collisions, got " + summary.totalCollisions);
+        assertTrue(summary.totalSeedsReverted == 0, "Expected 0 seeds reverted");
+        assertTrue(summary.results.size() == 3, "Expected 3 benchmark pattern results");
+        assertTrue(summary.meanSymmetryScore >= 0.0 && summary.meanSymmetryScore <= 100.0,
+                "Invalid meanSymmetryScore: " + summary.meanSymmetryScore);
+
+        for (FroggyCore.BenchmarkPatternResult r : summary.results) {
+            assertTrue(r.ok && r.deterministic, "Pattern failed benchmark: " + r.pattern);
+            assertTrue(r.coldMs >= 0.0 && !Double.isNaN(r.warmMeanMs) && r.warmMeanMs >= 0.0,
+                    "Expected valid coldMs and warmMeanMs for " + r.pattern);
+            assertTrue(r.minHouseClearance >= 0.0, "Expected non-negative minHouseClearance for " + r.pattern);
+            assertTrue(r.minStashClearance >= 0.0, "Expected non-negative minStashClearance for " + r.pattern);
+            assertTrue(r.minPairwiseClearance >= 0.0, "Expected non-negative minPairwiseClearance for " + r.pattern);
+            assertTrue(r.symmetryScore >= 0.0 && r.symmetryScore <= 100.0, "Invalid symmetryScore for " + r.pattern);
+        }
+
+        // Cold-every-round mode should leave warmMeanMs as NaN
+        FroggyCore.BenchmarkSummary coldOnly = FroggyCore.runBenchmark(
+                items, new String[] { "heart" }, prof, 6, "island", 2, true);
+        assertTrue(coldOnly.allOk && Double.isNaN(coldOnly.results.get(0).warmMeanMs),
+                "Expected NaN warmMeanMs in coldEveryRound mode");
+
+        // Invalid parameters must be rejected cleanly
+        int invalidRejections = 0;
+        try {
+            FroggyCore.runBenchmark(items, subset, prof, 6, "island", 0, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(items, subset, prof, 6, "island", 51, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(items, subset, prof, 0, "island", 1, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(items, subset, prof, 25, "island", 1, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(items, subset, prof, 6, "bogus-plane", 1, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(items, new String[] { "nonexistent-pattern" }, prof, 6, "island", 1, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(new ArrayList<>(), subset, prof, 6, "island", 1, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        try {
+            FroggyCore.runBenchmark(items, subset, null, 6, "island", 1, false);
+        } catch (IllegalArgumentException ex) { invalidRejections++; }
+        assertTrue(invalidRejections == 8,
+                "Expected all 8 invalid runBenchmark invocations to throw IllegalArgumentException, got " + invalidRejections);
+
+        passed++;
+        System.out.println("[PASS] testBenchmarkEngineAndSymmetryTelemetry (3 patterns x 2 rounds, 8 invalid-arg guards, mean="
+                + String.format("%.2fms", summary.overallMeanMs)
+                + ", meanSym=" + String.format("%.1f%%", summary.meanSymmetryScore) + ")");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -1027,6 +1105,7 @@ public final class OptimizerSelfTest {
         testClosedGradientIslandWithYellowItemsAndToggleVerification();
         testCurrencySparklesSpawnedTokensAnd12SlotInventorySweep();
         testRoutePatternCachingAndTelemetry();
+        testBenchmarkEngineAndSymmetryTelemetry();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }

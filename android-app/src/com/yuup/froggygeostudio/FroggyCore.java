@@ -22,6 +22,7 @@ import java.util.Set;
  */
 public final class FroggyCore {
 
+    public static final String ENGINE_VERSION = "2.7.0";
     public static final double GOLDEN_RATIO = (1.0 + Math.sqrt(5.0)) / 2.0;
     public static final double GOLDEN_ANGLE = 2.0 * Math.PI / (GOLDEN_RATIO * GOLDEN_RATIO);
 
@@ -348,7 +349,9 @@ public final class FroggyCore {
         public final int seedsReverted;
         public final double solveTimeMs;
         public final double minPairwiseClearance;
+        public final double minHouseClearance;
         public final double minStashClearance;
+        public final double symmetryScore;
         public final double densityScale;
         public final int routeCacheHits;
         public final int patternCacheHits;
@@ -360,7 +363,8 @@ public final class FroggyCore {
                 double totalDragPx, double dragSavedPct, int seedsReverted) {
             this(moves, noOps, finalTargetsIsland, finalRadii, totalItems, cyclesBroken, stashDetours,
                     drawerPanWarnings, totalDragPx, dragSavedPct, seedsReverted,
-                    0.0, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1.0, 0, 0);
+                    0.0, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY,
+                    100.0, 1.0, 0, 0);
         }
 
         public OptimizationPlan(
@@ -369,6 +373,20 @@ public final class FroggyCore {
                 int totalItems, int cyclesBroken, int stashDetours, int drawerPanWarnings,
                 double totalDragPx, double dragSavedPct, int seedsReverted,
                 double solveTimeMs, double minPairwiseClearance, double minStashClearance,
+                double densityScale, int routeCacheHits, int patternCacheHits) {
+            this(moves, noOps, finalTargetsIsland, finalRadii, totalItems, cyclesBroken, stashDetours,
+                    drawerPanWarnings, totalDragPx, dragSavedPct, seedsReverted,
+                    solveTimeMs, minPairwiseClearance, Double.POSITIVE_INFINITY, minStashClearance,
+                    100.0, densityScale, routeCacheHits, patternCacheHits);
+        }
+
+        public OptimizationPlan(
+                List<MoveStep> moves, List<MoveStep> noOps,
+                List<double[]> finalTargetsIsland, List<Double> finalRadii,
+                int totalItems, int cyclesBroken, int stashDetours, int drawerPanWarnings,
+                double totalDragPx, double dragSavedPct, int seedsReverted,
+                double solveTimeMs, double minPairwiseClearance, double minHouseClearance,
+                double minStashClearance, double symmetryScore,
                 double densityScale, int routeCacheHits, int patternCacheHits) {
             this.moves = moves;
             this.noOps = noOps;
@@ -383,10 +401,86 @@ public final class FroggyCore {
             this.seedsReverted = seedsReverted;
             this.solveTimeMs = solveTimeMs;
             this.minPairwiseClearance = minPairwiseClearance;
+            this.minHouseClearance = minHouseClearance;
             this.minStashClearance = minStashClearance;
+            this.symmetryScore = symmetryScore;
             this.densityScale = densityScale;
             this.routeCacheHits = routeCacheHits;
             this.patternCacheHits = patternCacheHits;
+        }
+    }
+
+    public static final class BenchmarkPatternResult {
+        public final String pattern;
+        public final boolean ok;
+        public final boolean deterministic;
+        public final int rounds;
+        public final double coldMs;
+        public final double warmMeanMs; // Double.NaN when no warm rounds executed
+        public final double minMs;
+        public final double medianMs;
+        public final double meanMs;
+        public final double maxMs;
+        public final int activeMoves;
+        public final int cyclesBroken;
+        public final int stashDetours;
+        public final int seedsReverted;
+        public final int collisions;
+        public final double minPairwiseClearance;
+        public final double minHouseClearance;
+        public final double minStashClearance;
+        public final double symmetryScore;
+
+        public BenchmarkPatternResult(
+                String pattern, boolean ok, boolean deterministic, int rounds,
+                double coldMs, double warmMeanMs, double minMs, double medianMs, double meanMs, double maxMs,
+                int activeMoves, int cyclesBroken, int stashDetours, int seedsReverted, int collisions,
+                double minPairwiseClearance, double minHouseClearance, double minStashClearance, double symmetryScore) {
+            this.pattern = pattern;
+            this.ok = ok;
+            this.deterministic = deterministic;
+            this.rounds = rounds;
+            this.coldMs = coldMs;
+            this.warmMeanMs = warmMeanMs;
+            this.minMs = minMs;
+            this.medianMs = medianMs;
+            this.meanMs = meanMs;
+            this.maxMs = maxMs;
+            this.activeMoves = activeMoves;
+            this.cyclesBroken = cyclesBroken;
+            this.stashDetours = stashDetours;
+            this.seedsReverted = seedsReverted;
+            this.collisions = collisions;
+            this.minPairwiseClearance = minPairwiseClearance;
+            this.minHouseClearance = minHouseClearance;
+            this.minStashClearance = minStashClearance;
+            this.symmetryScore = symmetryScore;
+        }
+    }
+
+    public static final class BenchmarkSummary {
+        public final String engineVersion;
+        public final boolean allOk;
+        public final boolean deterministicAll;
+        public final int totalCollisions;
+        public final int totalSeedsReverted;
+        public final double overallMeanMs;
+        public final double meanSymmetryScore;
+        public final List<BenchmarkPatternResult> results;
+
+        public BenchmarkSummary(
+                String engineVersion, boolean allOk, boolean deterministicAll,
+                int totalCollisions, int totalSeedsReverted,
+                double overallMeanMs, double meanSymmetryScore,
+                List<BenchmarkPatternResult> results) {
+            this.engineVersion = engineVersion;
+            this.allOk = allOk;
+            this.deterministicAll = deterministicAll;
+            this.totalCollisions = totalCollisions;
+            this.totalSeedsReverted = totalSeedsReverted;
+            this.overallMeanMs = overallMeanMs;
+            this.meanSymmetryScore = meanSymmetryScore;
+            this.results = Collections.unmodifiableList(new ArrayList<>(results));
         }
     }
 
@@ -2074,15 +2168,21 @@ public final class FroggyCore {
         double[][] targets = new double[n][2];
         double[][] livePos = new double[n][];
         double optimizedDirectPx = 0.0;
+        double minHouseCl = Double.POSITIVE_INFINITY;
         double minStashCl = Double.POSITIVE_INFINITY;
+        double anchorDriftSum = 0.0;
         List<Double> finalRadii = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             PlacedItem pi = workingItems.get(i);
             targets[i][0] = polished.get(i)[0];
             targets[i][1] = polished.get(i)[1];
             finalRadii.add(radii[i]);
+            double hCl = profile.houseClearance(targets[i][0], targets[i][1], radii[i]);
+            if (hCl < minHouseCl) minHouseCl = hCl;
             double sCl = profile.stashClearance(targets[i][0], targets[i][1], radii[i]);
             if (sCl < minStashCl) minStashCl = sCl;
+            double[] anc = assignedAnchors.get(i);
+            anchorDriftSum += Math.hypot(targets[i][0] - anc[0], targets[i][1] - anc[1]);
             if (pi.placed) {
                 livePos[i] = new double[] { pi.startU, pi.startV };
                 double[] ss = profile.islandToScreen(pi.startU, pi.startV);
@@ -2092,6 +2192,8 @@ public final class FroggyCore {
                 livePos[i] = null;
             }
         }
+        double meanDrift = anchorDriftSum / Math.max(1, n);
+        double symmetryScore = Math.round(Math.max(0.0, Math.min(100.0, 100.0 * (1.0 - meanDrift / 0.25))) * 10.0) / 10.0;
         double minPairCl = Double.POSITIVE_INFINITY;
         for (int i = 0; i < n; i++) {
             for (int j = i + 1; j < n; j++) {
@@ -2107,9 +2209,161 @@ public final class FroggyCore {
                 basePlan.moves, basePlan.noOps, basePlan.finalTargetsIsland, basePlan.finalRadii,
                 basePlan.totalItems, basePlan.cyclesBroken, basePlan.stashDetours, basePlan.drawerPanWarnings,
                 basePlan.totalDragPx, basePlan.dragSavedPct, basePlan.seedsReverted,
-                solveMs, minPairCl, minStashCl, densityScale,
+                solveMs, minPairCl, minHouseCl, minStashCl, symmetryScore, densityScale,
                 getRouteCacheHits() - routeHitsBefore,
                 getPatternCacheHits() - patHitsBefore
+        );
+    }
+
+    /**
+     * Deterministic multi-pattern latency, collision/clearance, and symmetry benchmark
+     * mirroring the Python `froggy-geo-studio benchmark` CLI engine.
+     */
+    public static BenchmarkSummary runBenchmark(
+            List<PlacedItem> items,
+            String[] patterns,
+            IslandProfile profile,
+            int symmetry,
+            String plane,
+            int rounds,
+            boolean coldEveryRound) {
+        if (items == null || items.isEmpty()) {
+            throw new IllegalArgumentException("Benchmark items must not be empty.");
+        }
+        if (profile == null) {
+            throw new IllegalArgumentException("Benchmark profile must not be null.");
+        }
+        if (rounds < 1 || rounds > 50) {
+            throw new IllegalArgumentException("rounds must be between 1 and 50.");
+        }
+        if (symmetry < 1 || symmetry > 24) {
+            throw new IllegalArgumentException("symmetry must be between 1 and 24.");
+        }
+        if (!"island".equals(plane) && !"screen".equals(plane)) {
+            throw new IllegalArgumentException("plane must be 'island' or 'screen'.");
+        }
+
+        Set<String> validSet = new HashSet<>(Arrays.asList(PATTERNS));
+        String[] selected = (patterns == null || patterns.length == 0) ? PATTERNS : patterns;
+        List<String> deduped = new ArrayList<>();
+        for (String p : selected) {
+            if (p == null || !validSet.contains(p)) {
+                throw new IllegalArgumentException("Unknown pattern: " + p);
+            }
+            if (!deduped.contains(p)) deduped.add(p);
+        }
+
+        List<BenchmarkPatternResult> results = new ArrayList<>(deduped.size());
+        boolean allOk = true;
+        boolean deterministicAll = true;
+        int totalCollisions = 0;
+        int totalSeedsReverted = 0;
+        double meanSum = 0.0;
+        double symSum = 0.0;
+
+        for (String pat : deduped) {
+            clearCaches();
+            double[] roundMs = new double[rounds];
+            OptimizationPlan basePlan = null;
+            boolean deterministic = true;
+
+            for (int r = 0; r < rounds; r++) {
+                if (coldEveryRound && r > 0) clearCaches();
+                long t0 = System.nanoTime();
+                OptimizationPlan plan = optimizeLayout(items, pat, profile, symmetry, plane);
+                roundMs[r] = (System.nanoTime() - t0) / 1_000_000.0;
+                if (basePlan == null) {
+                    basePlan = plan;
+                } else {
+                    if (plan.moves.size() != basePlan.moves.size()
+                            || plan.cyclesBroken != basePlan.cyclesBroken
+                            || plan.stashDetours != basePlan.stashDetours
+                            || plan.seedsReverted != basePlan.seedsReverted
+                            || plan.finalTargetsIsland.size() != basePlan.finalTargetsIsland.size()) {
+                        deterministic = false;
+                    } else {
+                        for (int i = 0; i < plan.finalTargetsIsland.size(); i++) {
+                            double[] a = plan.finalTargetsIsland.get(i);
+                            double[] b = basePlan.finalTargetsIsland.get(i);
+                            if (Math.abs(a[0] - b[0]) > 1e-6 || Math.abs(a[1] - b[1]) > 1e-6) {
+                                deterministic = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            int collisions = 0;
+            int n = basePlan.finalTargetsIsland.size();
+            boolean insideOk = true;
+            for (int i = 0; i < n; i++) {
+                double u = basePlan.finalTargetsIsland.get(i)[0];
+                double v = basePlan.finalTargetsIsland.get(i)[1];
+                double ri = basePlan.finalRadii.get(i);
+                if (profile.superellipseNorm(u, v) > profile.islandRadius - ri + 2e-3) {
+                    insideOk = false;
+                }
+                for (int j = i + 1; j < n; j++) {
+                    double u2 = basePlan.finalTargetsIsland.get(j)[0];
+                    double v2 = basePlan.finalTargetsIsland.get(j)[1];
+                    double rj = basePlan.finalRadii.get(j);
+                    if (Math.hypot(u - u2, v - v2) + 1e-3 < ri + rj) {
+                        collisions++;
+                    }
+                }
+            }
+
+            double[] sorted = Arrays.copyOf(roundMs, rounds);
+            Arrays.sort(sorted);
+            double sum = 0.0;
+            for (double v : roundMs) sum += v;
+            double mean = sum / rounds;
+            double median = (rounds % 2 == 1)
+                    ? sorted[rounds / 2]
+                    : 0.5 * (sorted[rounds / 2 - 1] + sorted[rounds / 2]);
+            double coldMs = roundMs[0];
+            double warmMean = Double.NaN;
+            if (!coldEveryRound && rounds > 1) {
+                double wSum = 0.0;
+                for (int r = 1; r < rounds; r++) wSum += roundMs[r];
+                warmMean = wSum / (rounds - 1);
+            }
+
+            boolean patOk = basePlan.seedsReverted == 0
+                    && collisions == 0
+                    && insideOk
+                    && deterministic
+                    && (Double.isInfinite(basePlan.minPairwiseClearance) || basePlan.minPairwiseClearance >= -0.001)
+                    && (Double.isInfinite(basePlan.minHouseClearance) || basePlan.minHouseClearance >= -0.001)
+                    && (Double.isInfinite(basePlan.minStashClearance) || basePlan.minStashClearance >= -0.001);
+
+            if (!patOk) allOk = false;
+            if (!deterministic) deterministicAll = false;
+            totalCollisions += collisions;
+            totalSeedsReverted += basePlan.seedsReverted;
+            meanSum += mean;
+            symSum += basePlan.symmetryScore;
+
+            results.add(new BenchmarkPatternResult(
+                    pat, patOk, deterministic, rounds,
+                    coldMs, warmMean, sorted[0], median, mean, sorted[rounds - 1],
+                    basePlan.moves.size(), basePlan.cyclesBroken, basePlan.stashDetours,
+                    basePlan.seedsReverted, collisions,
+                    basePlan.minPairwiseClearance, basePlan.minHouseClearance, basePlan.minStashClearance,
+                    basePlan.symmetryScore
+            ));
+        }
+
+        return new BenchmarkSummary(
+                ENGINE_VERSION,
+                allOk,
+                deterministicAll,
+                totalCollisions,
+                totalSeedsReverted,
+                meanSum / results.size(),
+                symSum / results.size(),
+                results
         );
     }
 

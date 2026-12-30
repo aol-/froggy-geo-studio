@@ -4,14 +4,17 @@
 
 ---
 
-## Easiest Option: 1-Tap Native Pixel App (`v2.6.0` APK — Recommended!)
+## Easiest Option: 1-Tap Native Pixel App (`v2.7.0` APK — Recommended!)
 
 **Zero Android Terminal commands. Zero Wireless Debugging. Zero ports, IPs, Split Screen, or QR codes.**
 
-1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.6.0.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.6.0.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
+1. On your Pixel 11 Pro (Android 11+), download and install **`froggy-geo-studio-v2.7.0.apk`** directly from [YUUP Labs](https://labs.yuup.com/froggy-geo-studio-v2.7.0.apk) or [GitHub Releases](https://github.com/aol-/froggy-geo-studio/releases/latest).
 2. Open **Froggy Geo Studio**, tap **`⚡ Prevent 1-Min Auto-Disable`** (1-tap Unrestricted Battery popup), and complete the guided **3-button one-time Accessibility setup** right inside the app (leave *Shortcut* OFF so Android's dot doesn't toggle it off).
 3. Pick any of the **7 geometric patterns** (`Concentric Mandala`, `Golden Fibonacci Spiral`, `Hexagonal Honeycomb`, `French Courtyard Diamond`, `Star & Polar Rose`, `Nested Heart`, or `4-Quadrant Themed Zones`) — **Full Sweep automatically harvests Weather Currency (`☀️ Sun`, `🌙 Moon`, `💧 Waterdrop`, `❄️ Snowflake`) & twinkling magic ground sparkles (plus the currency icons they spawn!), collects multiple ground items into your 12-slot inventory until filled, and re-deploys all collected & stacked items into your chosen geometric pattern**! (Pure In-Place Zero-Stash mode and Currency-Only mode are also 1 tap away in the dropdown.)
-4. **v2.6.0 Engine Acceleration & Diagnostics:** Both the Python engine and Android Java `FroggyCore` now use a 2D spatial-hash relaxation solver + squared-distance collision rejection, O(N) precomputed slot projections, bounded LRU caches for Stash detour routes & pattern slots, PNG decompression-bomb protection + fixed CLI `sweep`/`harvest` autopilot modes, enriched latency/clearance/symmetry telemetry, and `froggy-geo-studio doctor [--json]`.
+4. **v2.7.0 Benchmarks, Offline Vector Blueprints & Android Core Parity:**
+   - New **`froggy benchmark [--patterns ...] [--rounds N] [--cold] [--export-svg <path>] [--export-svg-dir <dir>] [--json]`** CLI subcommand (and matching pure-Java `FroggyCore.runBenchmark(...)`) for deterministic multi-pattern cold/warm latency, zero-collision/clearance, and symmetry benchmarking.
+   - Upgraded standalone offline SVG geometry blueprint exporter (**`render_layout_svg()` / `--export-svg <path>`**) rendering smooth superellipse island boundaries, clipped isometric `(u, v)` grids, Mushroom House & Stash cores + buffered clearance rings, exact $\sqrt{2}$ isometric item pads + clearance halos, directional drag/Stash-detour/nursery arrows, XML-escaped labels, and a telemetry legend written atomically.
+   - Builds on the 2D spatial-hash relaxation solver, bounded LRU route/pattern caches, PNG decompression-bomb guard, and `froggy doctor [--json]` health diagnostics.
 5. Tap **`▶ AUTO-OPEN FROGGY'S WORLD & ORGANIZE MY ITEMS`**. A live **Floating HUD Bar** appears at the top of *Froggy's World*, auto-calibrates your full-screen island bounds from the placement grid, keeps your screen awake while organizing, and releases stay-awake automatically when done.
 6. **Instant Emergency Stop:** Tap **`■ Stop`** on the floating bar, swipe Home anytime, or tap **`STOP`** in your notification bar. 100% offline on-device with zero network permissions.
 
@@ -41,11 +44,11 @@ The self-contained zero-sudo script caches portable OpenJDK 17 + Android SDK 34 
 2. **Settings → System → Developer options →** enable **Linux development environment** (downloads the native AVF Debian VM).
 3. Open the **Terminal** app from your app drawer.
 
-### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.6.0`)
+### 2. Install & Launch the Terminal CLI / Touch Control Center (`v2.7.0`)
 Inside the Pixel 11 Pro **Terminal** app (`droid@debian`):
 
 ```bash
-curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.6.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
+curl -fsSL https://labs.yuup.com/froggy-geo-studio-v2.7.0.tar.gz | tar -xz && cd froggy-geo-studio && ./install.sh && froggy studio
 ```
 
 1. Tap the top-right **Port Control** icon in Terminal to allow port **`8765`**.
@@ -186,7 +189,28 @@ froggy-geo-studio catalog --pool night
 froggy-geo-studio catalog --search lantern
 ```
 
-### 6. Optional Local Wireless ADB Helper (Pixel 11 Pro AVF Terminal)
+### 6. Multi-Pattern Latency, Clearance & Symmetry Benchmark + Offline SVG Blueprints
+Run deterministic multi-round benchmarks across any subset of patterns, emit machine-readable JSON, or export crisp standalone SVG geometry blueprints:
+
+```bash
+# Benchmark all 7 patterns (3 rounds each: Round 1 cold + Rounds 2..3 warm cache):
+froggy-geo-studio benchmark --rounds 3
+
+# JSON output for specific patterns + export offline SVG vector blueprint(s):
+froggy-geo-studio benchmark \
+  --patterns concentric,hex-lattice,star-rose \
+  --rounds 3 \
+  --export-svg-dir /tmp/froggy-blueprints \
+  --json
+
+# Pure cold-cache benchmark (clears LRU caches before every round):
+froggy-geo-studio benchmark --patterns all --rounds 2 --cold --json
+
+# Health, catalog, and cache diagnostics:
+froggy-geo-studio doctor --json
+```
+
+### 7. Optional Local Wireless ADB Helper (Pixel 11 Pro AVF Terminal)
 If you enable **Developer Options → Wireless Debugging** and install `adb` inside the Debian Terminal (`sudo apt update && sudo apt install -y adb`), you can capture live screenshots or rehearse hold-dwell-then-glide (`motionevent DOWN` → 190 ms dwell → smooth interpolated `MOVE` around Stash → `UP`) drags:
 
 ```bash

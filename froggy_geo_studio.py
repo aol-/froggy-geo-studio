@@ -29,6 +29,7 @@ import re
 import shutil
 import socket
 import socketserver
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -40,8 +41,9 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from xml.sax.saxutils import escape as _xml_escape
 
-__version__ = "2.6.0"
+__version__ = "2.7.0"
 
 _ROUTE_CACHE_MAX = 2048
 _PATTERN_CACHE_MAX = 64
@@ -2779,25 +2781,183 @@ def render_ansi_island(plan_result: Dict[str, Any], width: int = 58, use_color: 
     return "\n".join(lines)
 
 
-def export_svg(plan_result: Dict[str, Any], out_path: Path) -> None:
-    prof = plan_result["profile"]
-    w, h = prof["width"], prof["height"]
-    profile = build_device_profile(calibration=prof)
-    profile.width, profile.height = w, h
+def _atomic_write_text(out_path: Path, content: str, encoding: str = "utf-8") -> Path:
+    """Write text atomically using temp file + fsync + os.replace."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_name = tmp_f.name
+            tmp_f.write(content)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_name, target)
+        tmp_name = None
+        return target
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
-    # Build island superellipse outline polygon
-    poly_pts: List[str] = []
-    for k in range(120):
-        th = 2.0 * math.pi * k / 120.0
-        cu, cv = math.cos(th), math.sin(th)
-        se = profile.superellipse_norm(cu, cv)
-        u = cu * (profile.island_radius / max(1e-6, se))
-        v = cv * (profile.island_radius / max(1e-6, se))
-        sx, sy = profile.island_to_screen(u, v)
-        poly_pts.append(f"{sx:.1f},{sy:.1f}")
+
+_XML10_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+
+
+def _svg_esc(value: Any) -> str:
+    cleaned = _XML10_ILLEGAL_RE.sub("", str(value))
+    return _xml_escape(cleaned, {'"': "&quot;", "'": "&apos;"})
+
+
+def _strict_finite_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    fval = _strict_finite_float(value)
+    return default if fval is None else fval
+
+
+def _validate_symmetry(symmetry: int) -> int:
+    if isinstance(symmetry, bool) or not isinstance(symmetry, int) or not (1 <= symmetry <= 24):
+        raise ValueError("--symmetry must be an integer between 1 and 24.")
+    return symmetry
+
+
+def _validate_export_file_path(raw: str, flag_name: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{flag_name} must be a non-empty file path.")
+    if raw.endswith("/") or (os.sep != "/" and raw.endswith(os.sep)):
+        raise ValueError(f"{flag_name} target looks like a directory (provide a file path): {raw}")
+    target = Path(raw)
+    if target.exists() and target.is_dir():
+        raise ValueError(f"{flag_name} target is an existing directory (provide a file path): {raw}")
+    return target
+
+
+def _validate_export_dir_path(raw: str, flag_name: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{flag_name} must be a non-empty directory path.")
+    target = Path(raw)
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"{flag_name} target exists and is not a directory: {raw}")
+    return target
+
+
+def render_layout_svg(
+    plan_result: Dict[str, Any],
+    *,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    show_grid: bool = True,
+    show_clearances: bool = True,
+    show_routes: bool = True,
+    show_labels: bool = True,
+    title: Optional[str] = None,
+) -> str:
+    """
+    Render a standalone offline SVG geometry diagram of a solved Froggy layout.
+
+    Includes:
+      - Smooth superellipse island boundary (`|u|^p + |v|^p = R^p`) + safe margin ring
+      - Clipped isometric `(u, v)` coordinate grid & principal axes
+      - Bottom inventory drawer overlap zone
+      - Mushroom House & Stash Recycling Hazard cores plus buffered clearance rings
+      - Solved item footprints (exact sqrt(2) isometric circle projection), optional
+        clearance halos, height-tier & living-flora indicators, and XML-escaped labels
+      - Direct drags, Stash-avoiding dogleg detours (with tangent waypoint nodes),
+        and seed-safe nursery staging/unstaging arrows
+      - Self-contained telemetry banner & legend (zero external assets or fonts)
+    """
+    if not isinstance(plan_result, dict):
+        raise ValueError("plan_result must be a dictionary.")
+
+    default_profile = build_device_profile()
+    prof_raw = plan_result.get("profile")
+    prof = dict(prof_raw) if isinstance(prof_raw, dict) else {}
+
+    # Sanitize profile geometry strictly to finite bounded values (zero NaN/Inf SVG output)
+    safe_cal: Dict[str, Any] = {}
+    for attr in ("cx", "cy", "top_header_y", "bottom_drawer_y"):
+        v = _strict_finite_float(prof.get(attr))
+        if v is not None and -1e6 <= v <= 1e6:
+            safe_cal[attr] = v
+    for attr, lo, hi in (
+        ("sx", 1e-3, 1e6),
+        ("sy", 1e-3, 1e6),
+        ("island_radius", 0.05, 10.0),
+        ("island_exponent", 0.25, 32.0),
+    ):
+        v = _strict_finite_float(prof.get(attr))
+        if v is not None and lo <= v <= hi:
+            safe_cal[attr] = v
+    for obs_key, def_obs in (("house", default_profile.house), ("stash", default_profile.stash)):
+        raw_obs = prof.get(obs_key)
+        if isinstance(raw_obs, dict):
+            ou = _strict_finite_float(raw_obs.get("u"))
+            ov = _strict_finite_float(raw_obs.get("v"))
+            orad = _strict_finite_float(raw_obs.get("r"))
+            obuf = _strict_finite_float(raw_obs.get("buffer"))
+            safe_cal[obs_key] = {
+                "u": ou if (ou is not None and -10.0 <= ou <= 10.0) else def_obs.u,
+                "v": ov if (ov is not None and -10.0 <= ov <= 10.0) else def_obs.v,
+                "r": orad if (orad is not None and 0.0 <= orad <= 10.0) else def_obs.r,
+                "buffer": obuf if (obuf is not None and 0.0 <= obuf <= 10.0) else def_obs.buffer,
+            }
+
+    profile = build_device_profile(calibration=safe_cal if safe_cal else None)
+    raw_vw = _strict_finite_float(prof.get("width"))
+    raw_vh = _strict_finite_float(prof.get("height"))
+    vw = int(round(raw_vw)) if (raw_vw is not None and 64.0 <= raw_vw <= 16384.0) else profile.width
+    vh = int(round(raw_vh)) if (raw_vh is not None and 64.0 <= raw_vh <= 16384.0) else profile.height
+    profile.width, profile.height = vw, vh
+
+    out_w = vw if width is None else width
+    out_h = vh if height is None else height
+    if isinstance(out_w, bool) or not isinstance(out_w, int) or not (64 <= out_w <= 16384):
+        raise ValueError("width must be an integer between 64 and 16384.")
+    if isinstance(out_h, bool) or not isinstance(out_h, int) or not (64 <= out_h <= 16384):
+        raise ValueError("height must be an integer between 64 and 16384.")
+
+    sqrt2 = math.sqrt(2.0)
+
+    def _superellipse_path(radius: float, steps: int = 180) -> str:
+        pts: List[str] = []
+        r_safe = max(0.05, radius)
+        for k in range(steps):
+            th = 2.0 * math.pi * k / steps
+            cu, cv = math.cos(th), math.sin(th)
+            se = max(1e-6, profile.superellipse_norm(cu, cv))
+            u = cu * (r_safe / se)
+            v = cv * (r_safe / se)
+            sx, sy = profile.island_to_screen(u, v)
+            cmd = "M" if k == 0 else "L"
+            pts.append(f"{cmd}{_finite_float(sx):.1f},{_finite_float(sy):.1f}")
+        pts.append("Z")
+        return " ".join(pts)
+
+    island_path_d = _superellipse_path(profile.island_radius, steps=180)
+    safe_margin_path_d = _superellipse_path(max(0.05, profile.island_radius - 0.015), steps=144)
 
     hx, hy = profile.island_to_screen(profile.house.u, profile.house.v)
     stx, sty = profile.island_to_screen(profile.stash.u, profile.stash.v)
+    drawer_y = max(0.0, min(float(vh), _finite_float(prof.get("bottom_drawer_y"), profile.bottom_drawer_y)))
+    drawer_h = max(0.0, float(vh) - drawer_y)
 
     svg_colors = {
         "ivory": "#f3f6f4",
@@ -2811,47 +2971,300 @@ def export_svg(plan_result: Dict[str, Any], out_path: Path) -> None:
         "stone": "#9db4ab",
     }
 
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
-        '<rect width="100%" height="100%" fill="#07110d"/>',
-        f'<polygon points="{" ".join(poly_pts)}" fill="#10291e" stroke="#2ceaa3" stroke-width="5"/>',
-        f'<rect x="0" y="{prof["bottom_drawer_y"]}" width="{w}" height="{h - prof["bottom_drawer_y"]}" fill="rgba(255,159,28,0.12)" stroke="#ff9f1c" stroke-dasharray="14,10" stroke-width="3"/>',
-        f'<text x="40" y="{prof["bottom_drawer_y"] + 54}" fill="#ff9f1c" font-family="monospace" font-size="30">OPEN INVENTORY DRAWER OVERLAP ZONE (PAN CAMERA NORTH FIRST)</text>',
-        f'<ellipse cx="{hx:.1f}" cy="{hy:.1f}" rx="{profile.house.r * profile.sx * 1.35:.1f}" ry="{profile.house.r * profile.sy * 1.35:.1f}" fill="rgba(255,89,100,0.22)" stroke="#ff5964" stroke-width="4"/>',
-        f'<text x="{hx:.1f}" y="{hy + 10:.1f}" text-anchor="middle" fill="#ff9ca3" font-family="monospace" font-size="28" font-weight="bold">MUSHROOM HOUSE</text>',
-        f'<ellipse cx="{stx:.1f}" cy="{sty:.1f}" rx="{profile.stash.effective_r * profile.sx * 1.35:.1f}" ry="{profile.stash.effective_r * profile.sy * 1.35:.1f}" fill="rgba(255,209,102,0.18)" stroke="#ffd166" stroke-dasharray="10,8" stroke-width="4"/>',
-        f'<text x="{stx:.1f}" y="{sty + 10:.1f}" text-anchor="middle" fill="#ffd166" font-family="monospace" font-size="26" font-weight="bold">STASH HAZARD</text>',
+    pattern_name = str(plan_result.get("pattern", "custom"))
+    plane_name = str(plan_result.get("plane", "island"))
+    symmetry_val = plan_result.get("symmetry", 6)
+    version_str = str(plan_result.get("version", __version__))
+    placements = plan_result.get("placements") or []
+    moves = plan_result.get("moves") or []
+    metrics = plan_result.get("metrics") or {}
+    telemetry = metrics.get("telemetry") or {}
+
+    header_title = (
+        title
+        if title is not None
+        else f"FROGGY GEO STUDIO v{version_str} // {pattern_name.upper()} ({plane_name}, C{symmetry_val})"
+    )
+    active_moves = int(_finite_float(metrics.get("active_moves", len(moves)), float(len(moves))))
+    stash_detours = int(_finite_float(metrics.get("stash_detours", 0), 0.0))
+    cycles_broken = int(_finite_float(metrics.get("cycles_broken", 0), 0.0))
+    seeds_reverted = int(_finite_float(metrics.get("seeds_reverted", 0), 0.0))
+    sym_score = _strict_finite_float(telemetry.get("symmetry_score"))
+    min_pair_cl = _strict_finite_float(telemetry.get("min_pairwise_clearance"))
+    solve_ms = _strict_finite_float(telemetry.get("total_solve_ms"))
+    density_scale = max(0.1, min(2.0, _finite_float(telemetry.get("density_scale", 1.0), 1.0)))
+    clearance_pad = max(0.004, 0.012 * density_scale)
+
+    valid_placements: List[Tuple[int, Dict[str, Any], float, float, float]] = []
+    for idx, pl in enumerate(placements, start=1):
+        if not isinstance(pl, dict):
+            continue
+        tscr = pl.get("target_screen")
+        if not isinstance(tscr, (list, tuple)) or len(tscr) < 2:
+            continue
+        tx = _strict_finite_float(tscr[0])
+        ty = _strict_finite_float(tscr[1])
+        if tx is None or ty is None:
+            continue
+        raw_fp = _strict_finite_float(pl.get("footprint_radius"))
+        fp_r = max(0.005, min(2.0, raw_fp if (raw_fp is not None and raw_fp > 0.0) else 0.05))
+        valid_placements.append((idx, pl, tx, ty, fp_r))
+
+    kpi_bits = [
+        f"{len(valid_placements)} items",
+        f"{active_moves} safe drags",
+        f"{stash_detours} stash detours",
+        f"{cycles_broken} cycles broken",
+        f"{seeds_reverted} seeds reverted",
+    ]
+    if sym_score is not None:
+        kpi_bits.append(f"sym {sym_score:.1f}%")
+    if min_pair_cl is not None:
+        kpi_bits.append(f"min_cl {min_pair_cl:.4f}")
+    if solve_ms is not None:
+        kpi_bits.append(f"solve {solve_ms:.2f}ms")
+    kpi_line = "  |  ".join(kpi_bits)
+
+    parts: List[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw} {vh}" width="{out_w}" height="{out_h}" role="img" aria-label="{_svg_esc(header_title)}">',
+        f"<title>{_svg_esc(header_title)}</title>",
+        "<defs>",
+        '  <radialGradient id="bg-grad" cx="50%" cy="42%" r="70%">',
+        '    <stop offset="0%" stop-color="#0d2219"/>',
+        '    <stop offset="100%" stop-color="#050d0a"/>',
+        "  </radialGradient>",
+        '  <radialGradient id="turf-grad" cx="48%" cy="44%" r="60%">',
+        '    <stop offset="0%" stop-color="#173d2c"/>',
+        '    <stop offset="100%" stop-color="#0d241a"/>',
+        "  </radialGradient>",
+        '  <marker id="arrow-direct" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
+        '    <path d="M0,1 L9,5 L0,9 z" fill="#38f2ff"/>',
+        "  </marker>",
+        '  <marker id="arrow-detour" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">',
+        '    <path d="M0,1 L9,5 L0,9 z" fill="#ffd166"/>',
+        "  </marker>",
+        '  <marker id="arrow-stage" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
+        '    <path d="M0,1 L9,5 L0,9 z" fill="#c77dff"/>',
+        "  </marker>",
+        '  <marker id="arrow-inventory" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">',
+        '    <path d="M0,1 L9,5 L0,9 z" fill="#2ceaa3"/>',
+        "  </marker>",
+        '  <clipPath id="island-clip">',
+        f'    <path d="{island_path_d}"/>',
+        "  </clipPath>",
+        "</defs>",
+        # Layer 1: Backdrop
+        '<g id="layer-backdrop">',
+        f'  <rect x="0" y="0" width="{vw}" height="{vh}" fill="url(#bg-grad)"/>',
+        "</g>",
+        # Layer 2: Superellipse Island & Isometric Grid
+        '<g id="layer-island">',
+        f'  <path id="island-boundary" d="{island_path_d}" fill="url(#turf-grad)" stroke="#2ceaa3" stroke-width="5"/>',
+        f'  <path id="island-safe-margin" d="{safe_margin_path_d}" fill="none" stroke="#2ceaa3" stroke-opacity="0.28" stroke-dasharray="10,10" stroke-width="2"/>',
     ]
 
-    # Draw drag trajectories
-    for mv in plan_result["moves"]:
-        wps = mv["waypoints_screen"]
-        if len(wps) >= 2:
-            pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in wps)
-            stroke = "#ffd166" if mv["stash_detour"] else ("#c77dff" if mv["action"] in ("STAGE", "UNSTAGE") else "#38f2ff")
+    if show_grid:
+        parts.append('  <g id="isometric-grid" clip-path="url(#island-clip)">')
+        grid_steps = [-0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8]
+        for val in grid_steps:
+            is_axis = abs(val) < 1e-6
+            g_stroke = "#2ceaa3" if is_axis else "#74c69d"
+            g_op = "0.28" if is_axis else "0.13"
+            g_w = "2.2" if is_axis else "1.4"
+            x1, y1 = profile.island_to_screen(val, -1.15)
+            x2, y2 = profile.island_to_screen(val, 1.15)
             parts.append(
-                f'<polyline points="{pts_str}" fill="none" stroke="{stroke}" stroke-width="3.5" stroke-opacity="0.72" stroke-dasharray="10,6"/>'
+                f'    <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{g_stroke}" stroke-opacity="{g_op}" stroke-width="{g_w}"/>'
+            )
+            x3, y3 = profile.island_to_screen(-1.15, val)
+            x4, y4 = profile.island_to_screen(1.15, val)
+            parts.append(
+                f'    <line x1="{x3:.1f}" y1="{y3:.1f}" x2="{x4:.1f}" y2="{y4:.1f}" stroke="{g_stroke}" stroke-opacity="{g_op}" stroke-width="{g_w}"/>'
+            )
+        parts.append("  </g>")
+    parts.append("</g>")
+
+    # Layer 3: Bottom Inventory Drawer Overlap Zone
+    parts.extend([
+        '<g id="layer-drawer-zone">',
+        f'  <rect x="0" y="{drawer_y:.1f}" width="{vw}" height="{drawer_h:.1f}" fill="rgba(255,159,28,0.12)" stroke="#ff9f1c" stroke-dasharray="14,10" stroke-width="3"/>',
+        f'  <text x="40" y="{min(vh - 20.0, drawer_y + 52.0):.1f}" fill="#ff9f1c" font-family="monospace" font-size="26" font-weight="bold">OPEN INVENTORY DRAWER OVERLAP ZONE (PAN CAMERA NORTH FIRST)</text>',
+        "</g>",
+    ])
+
+    # Layer 4: Mushroom House & Stash Obstacles (Core + Buffered Clearance Rings)
+    house_core_rx = profile.house.r * profile.sx * sqrt2
+    house_core_ry = profile.house.r * profile.sy * sqrt2
+    house_buf_rx = profile.house.effective_r * profile.sx * sqrt2
+    house_buf_ry = profile.house.effective_r * profile.sy * sqrt2
+
+    stash_core_rx = profile.stash.r * profile.sx * sqrt2
+    stash_core_ry = profile.stash.r * profile.sy * sqrt2
+    stash_buf_rx = profile.stash.effective_r * profile.sx * sqrt2
+    stash_buf_ry = profile.stash.effective_r * profile.sy * sqrt2
+
+    parts.append('<g id="layer-obstacles">')
+    if show_clearances:
+        parts.append(
+            f'  <ellipse id="house-clearance-ring" cx="{hx:.1f}" cy="{hy:.1f}" rx="{house_buf_rx:.1f}" ry="{house_buf_ry:.1f}" fill="rgba(255,89,100,0.08)" stroke="#ff5964" stroke-opacity="0.65" stroke-dasharray="10,8" stroke-width="2.5"/>'
+        )
+    parts.append(
+        f'  <ellipse id="house-core" cx="{hx:.1f}" cy="{hy:.1f}" rx="{house_core_rx:.1f}" ry="{house_core_ry:.1f}" fill="rgba(255,89,100,0.26)" stroke="#ff5964" stroke-width="4"/>'
+    )
+    parts.append(
+        f'  <text x="{hx:.1f}" y="{hy + 8:.1f}" text-anchor="middle" fill="#ffd2d5" font-family="monospace" font-size="24" font-weight="bold">MUSHROOM HOUSE</text>'
+    )
+    if show_clearances:
+        parts.append(
+            f'  <ellipse id="stash-clearance-ring" cx="{stx:.1f}" cy="{sty:.1f}" rx="{stash_buf_rx:.1f}" ry="{stash_buf_ry:.1f}" fill="rgba(255,209,102,0.14)" stroke="#ffd166" stroke-dasharray="10,8" stroke-width="3.5"/>'
+        )
+    parts.append(
+        f'  <ellipse id="stash-core" cx="{stx:.1f}" cy="{sty:.1f}" rx="{stash_core_rx:.1f}" ry="{stash_core_ry:.1f}" fill="rgba(255,159,28,0.30)" stroke="#ff9f1c" stroke-width="3.5"/>'
+    )
+    parts.append(
+        f'  <text x="{stx:.1f}" y="{sty + 8:.1f}" text-anchor="middle" fill="#ffe699" font-family="monospace" font-size="23" font-weight="bold">STASH HAZARD</text>'
+    )
+    parts.append("</g>")
+
+    # Layer 5: Drag Trajectories, Stash Detour Waypoints, & Nursery Staging Spots
+    if show_routes:
+        parts.append('<g id="layer-routes">')
+        for mv in moves:
+            if not isinstance(mv, dict):
+                continue
+            raw_wps = mv.get("waypoints_screen") or []
+            wps: List[Tuple[float, float]] = []
+            for pt in raw_wps:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    px = _strict_finite_float(pt[0])
+                    py = _strict_finite_float(pt[1])
+                    if px is not None and py is not None:
+                        wps.append((px, py))
+            if len(wps) < 2:
+                continue
+
+            action = str(mv.get("action", "DIRECT"))
+            is_detour = bool(mv.get("stash_detour", False))
+            if is_detour:
+                r_cls, stroke, marker, dash, sw, op = "route-detour", "#ffd166", "url(#arrow-detour)", "12,6", "4.0", "0.90"
+            elif action in ("STAGE", "UNSTAGE"):
+                r_cls, stroke, marker, dash, sw, op = "route-stage", "#c77dff", "url(#arrow-stage)", "10,6", "3.5", "0.82"
+            elif action == "PLACE_FROM_INVENTORY":
+                r_cls, stroke, marker, dash, sw, op = "route-inventory", "#2ceaa3", "url(#arrow-inventory)", "6,8", "2.5", "0.52"
+            else:
+                r_cls, stroke, marker, dash, sw, op = "route-direct", "#38f2ff", "url(#arrow-direct)", "10,6", "3.0", "0.70"
+
+            pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in wps)
+            parts.append(
+                f'  <polyline class="{r_cls}" points="{pts_str}" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-opacity="{op}" stroke-dasharray="{dash}" marker-end="{marker}"/>'
+            )
+            if action != "PLACE_FROM_INVENTORY":
+                parts.append(
+                    f'  <circle class="route-origin" cx="{wps[0][0]:.1f}" cy="{wps[0][1]:.1f}" r="5.5" fill="{stroke}" fill-opacity="0.55"/>'
+                )
+            if is_detour and len(wps) > 2:
+                for wx, wy in wps[1:-1]:
+                    parts.append(
+                        f'  <circle class="detour-waypoint" cx="{wx:.1f}" cy="{wy:.1f}" r="7.5" fill="#07110d" stroke="#ffd166" stroke-width="3"/>'
+                    )
+            if action == "STAGE":
+                nx, ny = wps[-1]
+                parts.append(
+                    f'  <polygon class="nursery-spot" points="{nx:.1f},{ny - 11:.1f} {nx + 11:.1f},{ny:.1f} {nx:.1f},{ny + 11:.1f} {nx - 11:.1f},{ny:.1f}" fill="rgba(199,125,255,0.28)" stroke="#c77dff" stroke-width="2.5"/>'
+                )
+        parts.append("</g>")
+
+    # Layer 6: Solved Item Pads & Clearance Halos (non-finite target_screen already skipped)
+    parts.append('<g id="layer-placements">')
+    if show_clearances:
+        for _idx, pl, tx, ty, fp_r in valid_placements:
+            col = svg_colors.get(str(pl.get("color_family", "")), "#2ceaa3")
+            crx = (fp_r + clearance_pad) * profile.sx * sqrt2
+            cry = (fp_r + clearance_pad) * profile.sy * sqrt2
+            parts.append(
+                f'  <ellipse class="item-clearance" cx="{tx:.1f}" cy="{ty:.1f}" rx="{crx:.1f}" ry="{cry:.1f}" fill="none" stroke="{col}" stroke-opacity="0.30" stroke-dasharray="5,5" stroke-width="1.6"/>'
             )
 
-    # Draw target ornamental footprints
-    for idx, pl in enumerate(plan_result["placements"], start=1):
-        tx, ty = pl["target_screen"]
-        fill = svg_colors.get(pl["color_family"], "#2ceaa3")
-        rx = pl["footprint_radius"] * profile.sx * 1.32
-        ry = pl["footprint_radius"] * profile.sy * 1.32
-        parts.append(
-            f'<ellipse cx="{tx:.1f}" cy="{ty:.1f}" rx="{rx:.1f}" ry="{ry:.1f}" fill="{fill}" fill-opacity="0.32" stroke="{fill}" stroke-width="3"/>'
-        )
-        parts.append(
-            f'<text x="{tx:.1f}" y="{ty + 9:.1f}" text-anchor="middle" fill="#ffffff" font-family="monospace" font-size="24" font-weight="bold">{idx}:{pl["glyph"]}</text>'
-        )
+    for idx, pl, tx, ty, fp_r in valid_placements:
+        fill = svg_colors.get(str(pl.get("color_family", "")), "#2ceaa3")
+        rx = fp_r * profile.sx * sqrt2
+        ry = fp_r * profile.sy * sqrt2
+        name = str(pl.get("name", pl.get("uid", f"Item {idx}")))
+        cat = str(pl.get("category", "ornamental"))
+        col_fam = str(pl.get("color_family", "emerald"))
+        tier = int(_finite_float(pl.get("height_tier", 1), 1.0))
+        glyph = str(pl.get("glyph", "*"))
+        living = bool(pl.get("is_living_flora", False))
+        tip = f"#{idx} {name} ({cat}, {col_fam}, tier {tier}, r={fp_r:.3f})"
 
-    parts.append(
-        f'<text x="40" y="90" fill="#d8f5e3" font-family="monospace" font-size="38" font-weight="bold">FROGGY GEO STUDIO // {plan_result["pattern"].upper()} ({plan_result["metrics"]["active_moves"]} SAFE DRAGS, 0 SEEDS REVERTED)</text>'
+        parts.append('  <g class="item-node">')
+        parts.append(f"    <title>{_svg_esc(tip)}</title>")
+        parts.append(
+            f'    <ellipse class="item-pad" cx="{tx:.1f}" cy="{ty:.1f}" rx="{rx:.1f}" ry="{ry:.1f}" fill="{fill}" fill-opacity="0.34" stroke="{fill}" stroke-width="3"/>'
+        )
+        if tier >= 2:
+            parts.append(
+                f'    <ellipse cx="{tx:.1f}" cy="{ty:.1f}" rx="{rx * 0.68:.1f}" ry="{ry * 0.68:.1f}" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1.6"/>'
+            )
+        if living:
+            parts.append(
+                f'    <circle cx="{tx + rx * 0.65:.1f}" cy="{ty - ry * 0.65:.1f}" r="5.0" fill="#2ceaa3" stroke="#07110d" stroke-width="1.5"/>'
+            )
+        if show_labels:
+            parts.append(
+                f'    <text x="{tx:.1f}" y="{ty + 8:.1f}" text-anchor="middle" fill="#ffffff" font-family="monospace" font-size="22" font-weight="bold">{idx}:{_svg_esc(glyph)}</text>'
+            )
+        parts.append("  </g>")
+    parts.append("</g>")
+
+    # Layer 7: Header Telemetry Banner & Compact Legend
+    legend_y = max(200.0, min(drawer_y - 210.0, vh - 460.0))
+    parts.extend([
+        '<g id="layer-hud">',
+        f'  <rect x="24" y="24" width="{max(200, vw - 48)}" height="122" rx="16" fill="rgba(7,17,13,0.88)" stroke="#2ceaa3" stroke-opacity="0.55" stroke-width="2.5"/>',
+        f'  <text x="48" y="76" fill="#d8f5e3" font-family="monospace" font-size="34" font-weight="bold">{_svg_esc(header_title)}</text>',
+        f'  <text x="48" y="122" fill="#8fd6b8" font-family="monospace" font-size="23">{_svg_esc(kpi_line)}</text>',
+        f'  <g id="legend" transform="translate(32,{legend_y:.1f})">',
+        '    <rect x="0" y="0" width="465" height="190" rx="14" fill="rgba(7,17,13,0.88)" stroke="#2ceaa3" stroke-opacity="0.45" stroke-width="2"/>',
+        '    <text x="20" y="34" fill="#d8f5e3" font-family="monospace" font-size="21" font-weight="bold">LEGEND (OFFLINE VECTOR BLUEPRINT)</text>',
+        '    <line x1="20" y1="62" x2="62" y2="62" stroke="#38f2ff" stroke-width="4" stroke-dasharray="10,6"/>',
+        '    <text x="76" y="69" fill="#d8f5e3" font-family="monospace" font-size="19">Direct island drag</text>',
+        '    <line x1="20" y1="94" x2="62" y2="94" stroke="#ffd166" stroke-width="4" stroke-dasharray="12,6"/>',
+        '    <text x="76" y="101" fill="#ffd166" font-family="monospace" font-size="19">Stash detour route</text>',
+        '    <line x1="20" y1="126" x2="62" y2="126" stroke="#c77dff" stroke-width="4" stroke-dasharray="10,6"/>',
+        '    <text x="76" y="133" fill="#e5c8ff" font-family="monospace" font-size="19">Nursery cycle stage</text>',
+        '    <ellipse cx="41" cy="160" rx="18" ry="10" fill="rgba(44,234,163,0.32)" stroke="#2ceaa3" stroke-width="2.5"/>',
+        '    <text x="76" y="167" fill="#9de8cb" font-family="monospace" font-size="19">Item pad &amp; clearance</text>',
+        "  </g>",
+        "</g>",
+        "</svg>",
+    ])
+    return "\n".join(parts)
+
+
+def export_svg(
+    plan_result: Dict[str, Any],
+    out_path: Path,
+    *,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    show_grid: bool = True,
+    show_clearances: bool = True,
+    show_routes: bool = True,
+    show_labels: bool = True,
+    title: Optional[str] = None,
+) -> Path:
+    svg_text = render_layout_svg(
+        plan_result,
+        width=width,
+        height=height,
+        show_grid=show_grid,
+        show_clearances=show_clearances,
+        show_routes=show_routes,
+        show_labels=show_labels,
+        title=title,
     )
-    parts.append("</svg>")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(parts), encoding="utf-8")
+    return _atomic_write_text(Path(out_path), svg_text, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -3449,6 +3862,13 @@ def cmd_catalog(args: argparse.Namespace) -> int:
 
 
 def cmd_demo(args: argparse.Namespace) -> int:
+    try:
+        _validate_symmetry(args.symmetry)
+        svg_target = _validate_export_file_path(args.export_svg, "--export-svg") if args.export_svg is not None else None
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
     catalog = Catalog.load(Path(args.catalog))
     demo_spec = (
         "Lamp Post:6, Owl Statue:2, Fox Shrine:1, Chessboard:1, "
@@ -3470,18 +3890,23 @@ def cmd_demo(args: argparse.Namespace) -> int:
     if args.export_html:
         out_html = export_studio_html(Path(args.export_html), catalog=catalog, plan_result=plan_result)
         print(f"\nExported interactive Touch Studio HTML -> {out_html}")
-    if args.export_svg:
-        export_svg(plan_result, Path(args.export_svg))
-        print(f"Exported SVG blueprint -> {args.export_svg}")
+    if svg_target is not None:
+        export_svg(plan_result, svg_target)
+        print(f"Exported SVG blueprint -> {svg_target}")
     if args.export_json:
-        p = Path(args.export_json)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(plan_result, indent=2), encoding="utf-8")
+        p = _atomic_write_text(Path(args.export_json), json.dumps(plan_result, indent=2))
         print(f"Exported plan JSON -> {p}")
     return 0
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    try:
+        _validate_symmetry(args.symmetry)
+        svg_target = _validate_export_file_path(args.export_svg, "--export-svg") if args.export_svg is not None else None
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
     catalog = Catalog.load(Path(args.catalog))
     if args.inventory:
         placed, profile, _raw = load_inventory_json(Path(args.inventory), catalog)
@@ -3515,13 +3940,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if args.export_html:
         out_html = export_studio_html(Path(args.export_html), catalog=catalog, plan_result=plan_result)
         print(f"\nExported interactive Touch Studio HTML -> {out_html}")
-    if args.export_svg:
-        export_svg(plan_result, Path(args.export_svg))
-        print(f"Exported SVG blueprint -> {args.export_svg}")
+    if svg_target is not None:
+        export_svg(plan_result, svg_target)
+        print(f"Exported SVG blueprint -> {svg_target}")
     if args.export_json:
-        p = Path(args.export_json)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(plan_result, indent=2), encoding="utf-8")
+        p = _atomic_write_text(Path(args.export_json), json.dumps(plan_result, indent=2))
         print(f"Exported plan JSON -> {p}")
     return 0
 
@@ -3889,6 +4312,352 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+DEFAULT_BENCHMARK_SPEC = (
+    "Lamp Post:6, Owl Statue:2, Fox Shrine:1, Chessboard:1, "
+    "Apple Tree:2, Potted Fir Tree:2, Moonflower:4, Glowing Fern:2, "
+    "Sunflower:4, Stone Path:4"
+)
+
+
+def parse_patterns_arg(raw: Optional[str]) -> List[str]:
+    """Parse comma-separated pattern names (case-insensitive) or 'all', preserving order and rejecting invalid entries."""
+    if raw is None:
+        return list(PATTERN_INFO.keys())
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"--patterns must not be empty. Choose 'all' or comma-separated: {', '.join(PATTERN_INFO)}")
+    if text.lower() in ("all", "*"):
+        return list(PATTERN_INFO.keys())
+    tokens = [tok.strip().lower() for tok in text.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValueError("--patterns contains an empty pattern entry (remove trailing/double commas).")
+    invalid = [tok for tok in tokens if tok not in PATTERN_INFO]
+    if invalid:
+        raise ValueError(
+            f"Unknown pattern(s): {', '.join(invalid)}. Valid patterns: {', '.join(PATTERN_INFO)}"
+        )
+    deduped: List[str] = []
+    for tok in tokens:
+        if tok not in deduped:
+            deduped.append(tok)
+    return deduped
+
+
+def run_benchmark(
+    catalog: Catalog,
+    *,
+    patterns: Optional[Sequence[str]] = None,
+    rounds: int = 3,
+    symmetry: int = 6,
+    plane: str = "island",
+    items_spec: Optional[str] = None,
+    seed: int = 42,
+    device: str = "pixel-11-pro",
+    resolution: Optional[str] = None,
+    cold_every_round: bool = False,
+    profile: Optional[IslandProfile] = None,
+    return_plans: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]] | Dict[str, Any]:
+    """
+    Run a deterministic multi-pattern latency, collision/clearance, and symmetry benchmark.
+
+    Each pattern starts from a cleared LRU cache so results are independent of subset/order.
+    With `cold_every_round=False` (default), Round 1 measures cold solve latency and
+    Rounds 2..N measure warm cached solve latency; with `cold_every_round=True`, caches
+    are cleared before every single round.
+    """
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or not (1 <= rounds <= 50):
+        raise ValueError("--rounds must be an integer between 1 and 50.")
+    _validate_symmetry(symmetry)
+    if plane not in ("island", "screen"):
+        raise ValueError("--plane must be 'island' or 'screen'.")
+
+    if patterns is None:
+        selected_patterns = list(PATTERN_INFO.keys())
+    else:
+        selected_patterns = []
+        for pat in patterns:
+            norm = pat.strip().lower() if isinstance(pat, str) else ""
+            if norm not in PATTERN_INFO:
+                raise ValueError(f"Unknown pattern '{pat}'. Valid patterns: {', '.join(PATTERN_INFO)}")
+            if norm not in selected_patterns:
+                selected_patterns.append(norm)
+        if not selected_patterns:
+            raise ValueError("At least one pattern must be selected for benchmark.")
+
+    spec_text = items_spec.strip() if items_spec is not None else DEFAULT_BENCHMARK_SPEC
+    if not spec_text:
+        raise ValueError("--items specification must not be empty.")
+
+    prof = profile if profile is not None else build_device_profile(device=device, resolution=resolution)
+    pairs = parse_items_spec(spec_text, catalog)
+    placed = expand_spec_to_placed_items(pairs, profile=prof, simulate_scattered=True, seed=seed)
+
+    pattern_results: Dict[str, Any] = {}
+    first_plans: Dict[str, Dict[str, Any]] = {}
+    all_ok = True
+    deterministic_all = True
+    total_collisions = 0
+    total_house_violations = 0
+    total_stash_violations = 0
+    total_island_escapes = 0
+    total_seeds_reverted = 0
+    all_means: List[float] = []
+    all_syms: List[float] = []
+    worst_pair_cl: Optional[float] = None
+
+    for pat in selected_patterns:
+        clear_caches()
+        cache_before = get_cache_stats()
+        round_ms: List[float] = []
+        base_plan: Optional[Dict[str, Any]] = None
+        base_sig: Optional[Tuple[Any, ...]] = None
+        deterministic = True
+
+        for r_idx in range(rounds):
+            if cold_every_round and r_idx > 0:
+                clear_caches()
+            t0 = time.perf_counter()
+            res = optimize_layout(placed, pattern=pat, profile=prof, symmetry=symmetry, plane=plane)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            round_ms.append(round(elapsed_ms, 3))
+            sig = (
+                tuple((pl["uid"], tuple(pl["target_island"])) for pl in res["placements"]),
+                res["metrics"]["active_moves"],
+                res["metrics"]["cycles_broken"],
+                res["metrics"]["stash_detours"],
+                res["metrics"]["seeds_reverted"],
+            )
+            if base_plan is None:
+                base_plan = res
+                base_sig = sig
+            elif sig != base_sig:
+                deterministic = False
+
+        assert base_plan is not None
+        first_plans[pat] = base_plan
+        cache_after = get_cache_stats()
+        pls = base_plan["placements"]
+        metrics = base_plan["metrics"]
+        tel = metrics["telemetry"]
+
+        collisions = 0
+        house_violations = 0
+        stash_violations = 0
+        island_escapes = 0
+        for i, pl in enumerate(pls):
+            u, v = pl["target_island"]
+            ri = pl["footprint_radius"]
+            if prof.superellipse_norm(u, v) > prof.island_radius - ri + 2e-3:
+                island_escapes += 1
+            if prof.house_clearance(u, v, r=ri) < -1e-3:
+                house_violations += 1
+            if prof.stash_clearance(u, v, r=ri) < -1e-3:
+                stash_violations += 1
+            for j in range(i + 1, len(pls)):
+                u2, v2 = pls[j]["target_island"]
+                rj = pls[j]["footprint_radius"]
+                if math.hypot(u - u2, v - v2) + 1e-3 < ri + rj:
+                    collisions += 1
+
+        sorted_ms = sorted(round_ms)
+        p95_idx = min(len(sorted_ms) - 1, max(0, math.ceil(0.95 * len(sorted_ms)) - 1))
+        cold_ms = round_ms[0]
+        warm_mean_ms = (
+            round(statistics.fmean(round_ms[1:]), 3)
+            if (not cold_every_round and len(round_ms) > 1)
+            else None
+        )
+        mean_ms = round(statistics.fmean(round_ms), 3)
+        median_ms = round(statistics.median(round_ms), 3)
+
+        min_pair_cl = tel["min_pairwise_clearance"]
+        min_house_cl = tel["min_house_clearance"]
+        min_stash_cl = tel["min_stash_clearance"]
+        pat_ok = (
+            metrics["seeds_reverted"] == 0
+            and collisions == 0
+            and house_violations == 0
+            and stash_violations == 0
+            and island_escapes == 0
+            and deterministic
+            and (min_pair_cl is None or min_pair_cl >= -0.001)
+            and (min_house_cl is None or min_house_cl >= -0.001)
+            and (min_stash_cl is None or min_stash_cl >= -0.001)
+        )
+        if not pat_ok:
+            all_ok = False
+        if not deterministic:
+            deterministic_all = False
+
+        total_collisions += collisions
+        total_house_violations += house_violations
+        total_stash_violations += stash_violations
+        total_island_escapes += island_escapes
+        total_seeds_reverted += metrics["seeds_reverted"]
+        all_means.append(mean_ms)
+        all_syms.append(float(tel["symmetry_score"]))
+        if min_pair_cl is not None:
+            worst_pair_cl = min_pair_cl if worst_pair_cl is None else min(worst_pair_cl, min_pair_cl)
+
+        pattern_results[pat] = {
+            "ok": pat_ok,
+            "deterministic": deterministic,
+            "rounds": rounds,
+            "round_ms": round_ms,
+            "cold_ms": cold_ms,
+            "warm_mean_ms": warm_mean_ms,
+            "min_ms": sorted_ms[0],
+            "median_ms": median_ms,
+            "mean_ms": mean_ms,
+            "p95_ms": sorted_ms[p95_idx],
+            "max_ms": sorted_ms[-1],
+            "items": len(pls),
+            "active_moves": metrics["active_moves"],
+            "cycles_broken": metrics["cycles_broken"],
+            "stash_detours": metrics["stash_detours"],
+            "seeds_reverted": metrics["seeds_reverted"],
+            "collisions": collisions,
+            "house_violations": house_violations,
+            "stash_violations": stash_violations,
+            "island_escapes": island_escapes,
+            "min_pairwise_clearance": min_pair_cl,
+            "min_house_clearance": min_house_cl,
+            "min_stash_clearance": min_stash_cl,
+            "symmetry_score": tel["symmetry_score"],
+            "mean_anchor_drift": tel["mean_anchor_drift"],
+            "drag_distance_saved_pct": metrics["drag_distance_saved_pct"],
+            "density_scale": tel["density_scale"],
+            "route_cache_hits": cache_after["route_hits"] - cache_before["route_hits"],
+            "pattern_cache_hits": cache_after["pattern_hits"] - cache_before["pattern_hits"],
+        }
+
+    fastest_pat = min(pattern_results, key=lambda k: pattern_results[k]["mean_ms"])
+    highest_sym_pat = max(pattern_results, key=lambda k: pattern_results[k]["symmetry_score"])
+
+    report: Dict[str, Any] = {
+        "version": __version__,
+        "status": "ok" if all_ok else "error",
+        "ok": all_ok,
+        "mode": "cold" if cold_every_round else "cold+warm",
+        "config": {
+            "patterns": selected_patterns,
+            "rounds": rounds,
+            "symmetry": symmetry,
+            "plane": plane,
+            "seed": seed,
+            "device": prof.name,
+            "resolution": f"{prof.width}x{prof.height}",
+            "item_count": len(placed),
+            "items_spec": spec_text,
+        },
+        "summary": {
+            "patterns_tested": len(pattern_results),
+            "patterns_passed": sum(1 for v in pattern_results.values() if v["ok"]),
+            "deterministic_all": deterministic_all,
+            "total_collisions": total_collisions,
+            "total_house_violations": total_house_violations,
+            "total_stash_violations": total_stash_violations,
+            "total_island_escapes": total_island_escapes,
+            "total_seeds_reverted": total_seeds_reverted,
+            "overall_mean_ms": round(statistics.fmean(all_means), 3),
+            "mean_symmetry_score": round(statistics.fmean(all_syms), 2),
+            "worst_pairwise_clearance": worst_pair_cl,
+            "fastest_pattern": fastest_pat,
+            "highest_symmetry_pattern": highest_sym_pat,
+        },
+        "patterns": pattern_results,
+    }
+    if return_plans:
+        return report, first_plans
+    return report
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    """Run deterministic multi-pattern latency, clearance, and symmetry benchmark."""
+    try:
+        export_svg_raw = getattr(args, "export_svg", None)
+        export_svg_dir_raw = getattr(args, "export_svg_dir", None)
+        if export_svg_raw is not None and export_svg_dir_raw is not None:
+            raise ValueError("--export-svg and --export-svg-dir cannot be combined; choose one.")
+        svg_file_target = (
+            _validate_export_file_path(export_svg_raw, "--export-svg")
+            if export_svg_raw is not None
+            else None
+        )
+        svg_dir_target = (
+            _validate_export_dir_path(export_svg_dir_raw, "--export-svg-dir")
+            if export_svg_dir_raw is not None
+            else None
+        )
+
+        selected = parse_patterns_arg(args.patterns)
+        catalog = Catalog.load(Path(args.catalog))
+        report, first_plans = run_benchmark(
+            catalog,
+            patterns=selected,
+            rounds=args.rounds,
+            symmetry=args.symmetry,
+            plane=args.plane,
+            items_spec=args.items,
+            seed=args.seed,
+            device=args.device,
+            resolution=args.resolution,
+            cold_every_round=bool(args.cold),
+            return_plans=True,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
+    exported_svgs: Dict[str, str] = {}
+    if svg_file_target is not None:
+        first_pat = selected[0]
+        svg_path = export_svg(first_plans[first_pat], svg_file_target)
+        exported_svgs[first_pat] = str(svg_path)
+    elif svg_dir_target is not None:
+        svg_dir_target.mkdir(parents=True, exist_ok=True)
+        for pat in selected:
+            svg_path = export_svg(first_plans[pat], svg_dir_target / f"{pat}.svg")
+            exported_svgs[pat] = str(svg_path)
+    if exported_svgs:
+        report["exported_svgs"] = exported_svgs
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        cfg = report["config"]
+        summ = report["summary"]
+        print(
+            f"Froggy Geo Studio v{__version__} Benchmark ({report['status'].upper()}) — "
+            f"{cfg['item_count']} items, {cfg['rounds']} round(s)/pattern [{report['mode']}], "
+            f"plane={cfg['plane']}, C{cfg['symmetry']}, seed={cfg['seed']}"
+        )
+        print(
+            f"{'PATTERN':14s} {'OK':4s} {'COLD(ms)':>9s} {'WARM(ms)':>9s} {'MED(ms)':>9s} "
+            f"{'P95(ms)':>9s} {'SYM%':>6s} {'MIN_CL':>8s} {'MOVES':>6s} {'DET':>4s}"
+        )
+        print("-" * 88)
+        for pat, row in report["patterns"].items():
+            warm_s = f"{row['warm_mean_ms']:9.2f}" if row["warm_mean_ms"] is not None else f"{'n/a':>9s}"
+            cl_s = f"{row['min_pairwise_clearance']:8.4f}" if row["min_pairwise_clearance"] is not None else f"{'n/a':>8s}"
+            badge = "OK" if row["ok"] else "FAIL"
+            print(
+                f"{pat:14s} {badge:4s} {row['cold_ms']:9.2f} {warm_s} {row['median_ms']:9.2f} "
+                f"{row['p95_ms']:9.2f} {row['symmetry_score']:6.1f} {cl_s} {row['active_moves']:6d} {row['stash_detours']:4d}"
+            )
+        print("-" * 88)
+        print(
+            f"Summary: {summ['patterns_passed']}/{summ['patterns_tested']} passed | "
+            f"collisions={summ['total_collisions']} | seeds_reverted={summ['total_seeds_reverted']} | "
+            f"mean={summ['overall_mean_ms']:.2f}ms | mean_sym={summ['mean_symmetry_score']:.1f}% | "
+            f"fastest={summ['fastest_pattern']} | top_sym={summ['highest_symmetry_pattern']}"
+        )
+        for pat, path_str in exported_svgs.items():
+            print(f"Exported SVG ({pat}) -> {path_str}")
+    return 0 if report["ok"] else 1
+
+
 def _print_quick_card() -> None:
     print("+--------------------------------------------+")
     print(f"|   FROGGY GEO STUDIO v{__version__:<6} (Pixel 11 Pro)  |")
@@ -3898,6 +4667,8 @@ def _print_quick_card() -> None:
     print("  froggy autopilot Auto-open & place items!")
     print("  froggy studio    Mobile Touch Studio :8765")
     print("  froggy demo      28-item geometric demo")
+    print("  froggy benchmark Multi-pattern speed/sym bench")
+    print("  froggy doctor    Health & cache diagnostics")
     print("  froggy update    Update to latest version")
     print("  froggy --help    Full CLI options")
 
@@ -4130,6 +4901,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--resolution", default=None)
     p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON.")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_bench = sub.add_parser(
+        "benchmark",
+        help="Run deterministic multi-pattern solve latency, collision/clearance, and symmetry benchmarks.",
+    )
+    p_bench.add_argument("--patterns", default="all", help="Comma-separated pattern list or 'all' (default: all).")
+    p_bench.add_argument("--rounds", type=int, default=3, help="Optimization rounds per pattern (1..50, default: 3).")
+    p_bench.add_argument("--symmetry", type=int, default=6, help="Rotational symmetry fold (1..24, default: 6).")
+    p_bench.add_argument("--plane", default="island", choices=["island", "screen"])
+    p_bench.add_argument("--items", default=None, help="Optional item shorthand override (default: 28-item showcase mix).")
+    p_bench.add_argument("--seed", type=int, default=42, help="Deterministic scatter seed (default: 42).")
+    p_bench.add_argument("--device", default="pixel-11-pro")
+    p_bench.add_argument("--resolution", default=None)
+    p_bench.add_argument("--cold", action="store_true", help="Clear route & pattern caches before every round.")
+    p_bench.add_argument("--export-svg", default=None, help="Export offline SVG layout diagram for the first benchmarked pattern.")
+    p_bench.add_argument("--export-svg-dir", default=None, help="Export offline SVG layout diagrams for every benchmarked pattern into a directory.")
+    p_bench.add_argument("--json", action="store_true", help="Output benchmark report as JSON.")
+    p_bench.set_defaults(func=cmd_benchmark)
 
     return parser
 

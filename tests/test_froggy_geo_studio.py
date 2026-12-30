@@ -1038,5 +1038,297 @@ class TestStudioLiveHttpApi(unittest.TestCase):
         self.assertGreaterEqual(res["telemetry"]["solve_ms"], 0.0)
 
 
+class TestBenchmarkAndSvgExporter(unittest.TestCase):
+    def setUp(self) -> None:
+        self.catalog = fgs.Catalog.load()
+        self.profile = fgs.build_device_profile("pixel-11-pro")
+
+    def test_benchmark_cli_json_determinism_and_cold_mode(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        buf1 = io.StringIO()
+        with redirect_stdout(buf1):
+            rc1 = fgs.main(["benchmark", "--patterns", "concentric,hex-lattice,star-rose", "--rounds", "2", "--seed", "42", "--json"])
+        self.assertEqual(rc1, 0)
+        rep1 = json.loads(buf1.getvalue())
+
+        self.assertEqual(rep1["version"], fgs.__version__)
+        self.assertEqual(rep1["status"], "ok")
+        self.assertTrue(rep1["ok"])
+        self.assertEqual(rep1["mode"], "cold+warm")
+        self.assertEqual(list(rep1["patterns"].keys()), ["concentric", "hex-lattice", "star-rose"])
+        self.assertTrue(rep1["summary"]["deterministic_all"])
+        self.assertEqual(rep1["summary"]["total_collisions"], 0)
+        self.assertEqual(rep1["summary"]["total_seeds_reverted"], 0)
+        self.assertEqual(rep1["summary"]["patterns_passed"], 3)
+
+        for pat, row in rep1["patterns"].items():
+            self.assertTrue(row["ok"], f"Pattern {pat} failed benchmark")
+            self.assertTrue(row["deterministic"])
+            self.assertEqual(len(row["round_ms"]), 2)
+            self.assertGreaterEqual(row["cold_ms"], 0.0)
+            self.assertIsNotNone(row["warm_mean_ms"])
+            self.assertGreaterEqual(row["warm_mean_ms"], 0.0)
+            self.assertGreaterEqual(row["pattern_cache_hits"], 1)
+            self.assertEqual(row["collisions"], 0)
+            self.assertEqual(row["house_violations"], 0)
+            self.assertEqual(row["stash_violations"], 0)
+            self.assertEqual(row["island_escapes"], 0)
+            self.assertGreaterEqual(row["symmetry_score"], 0.0)
+            self.assertLessEqual(row["symmetry_score"], 100.0)
+
+        # Second invocation with identical seed must reproduce identical deterministic metrics
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = fgs.main(["benchmark", "--patterns", "concentric,hex-lattice,star-rose", "--rounds", "2", "--seed", "42", "--json"])
+        self.assertEqual(rc2, 0)
+        rep2 = json.loads(buf2.getvalue())
+        for pat in ("concentric", "hex-lattice", "star-rose"):
+            for key in (
+                "active_moves",
+                "cycles_broken",
+                "stash_detours",
+                "symmetry_score",
+                "min_pairwise_clearance",
+                "min_house_clearance",
+                "min_stash_clearance",
+                "collisions",
+            ):
+                self.assertEqual(rep1["patterns"][pat][key], rep2["patterns"][pat][key], f"Drift in {pat}.{key}")
+
+        # --cold mode clears cache every round so warm_mean_ms is None & pattern_cache_hits == 0
+        buf_cold = io.StringIO()
+        with redirect_stdout(buf_cold):
+            rc_cold = fgs.main(["benchmark", "--patterns", "heart", "--rounds", "2", "--cold", "--json"])
+        self.assertEqual(rc_cold, 0)
+        rep_cold = json.loads(buf_cold.getvalue())
+        self.assertEqual(rep_cold["mode"], "cold")
+        self.assertIsNone(rep_cold["patterns"]["heart"]["warm_mean_ms"])
+        self.assertEqual(rep_cold["patterns"]["heart"]["pattern_cache_hits"], 0)
+
+        # Human-readable table output works cleanly (including case-insensitive --patterns)
+        buf_txt = io.StringIO()
+        with redirect_stdout(buf_txt):
+            rc_txt = fgs.main(["benchmark", "--patterns", "Diamond-Grid,CONCENTRIC", "--rounds", "1"])
+        self.assertEqual(rc_txt, 0)
+        self.assertIn("diamond-grid", buf_txt.getvalue())
+        self.assertIn("concentric", buf_txt.getvalue())
+        self.assertIn("Summary:", buf_txt.getvalue())
+
+    def test_benchmark_rejects_invalid_arguments(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            existing_dir = td_p / "adir"
+            existing_dir.mkdir()
+            existing_file = td_p / "afile.txt"
+            existing_file.write_text("hi", encoding="utf-8")
+
+            bad_invocations = [
+                ["benchmark", "--rounds", "0"],
+                ["benchmark", "--rounds", "-3"],
+                ["benchmark", "--rounds", "51"],
+                ["benchmark", "--patterns", "not-a-pattern"],
+                ["benchmark", "--patterns", "concentric,"],
+                ["benchmark", "--patterns", ""],
+                ["benchmark", "--symmetry", "0"],
+                ["benchmark", "--symmetry", "25"],
+                ["benchmark", "--export-svg", str(existing_dir)],
+                ["benchmark", "--export-svg-dir", str(existing_file)],
+                ["benchmark", "--export-svg", str(td_p / "one.svg"), "--export-svg-dir", str(td_p / "many")],
+                ["demo", "--symmetry", "0"],
+                ["demo", "--export-svg", str(existing_dir)],
+                ["plan", "--items", "Lamp Post:2", "--symmetry", "0"],
+                ["plan", "--items", "Lamp Post:2", "--export-svg", str(existing_dir)],
+            ]
+            for argv in bad_invocations:
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = fgs.main(argv)
+                self.assertEqual(rc, 2, f"Expected exit 2 for {argv}, got {rc}")
+                self.assertIn("error:", err.getvalue())
+
+    def test_render_layout_svg_xml_validity_escaping_and_atomic_export(self) -> None:
+        import copy
+        import io
+        import xml.etree.ElementTree as ET
+        from contextlib import redirect_stdout
+
+        pairs = fgs.parse_items_spec(
+            "Lamp Post:4, Owl Statue:2, Apple Tree:2, Moonflower:6, Stone Path:4",
+            self.catalog,
+        )
+        placed = fgs.expand_spec_to_placed_items(pairs, profile=self.profile, simulate_scattered=True, seed=19)
+        plan = fgs.optimize_layout(placed, pattern="concentric", profile=self.profile, symmetry=6, plane="island")
+
+        # Inject a synthetic Stash detour move, XML-special & XML-1.0 illegal control characters
+        plan_copy = copy.deepcopy(plan)
+        plan_copy["placements"][0]["name"] = 'Moon & <Star>\x00\x0b\x1b[31m "Special" \'Pad\''
+        plan_copy["placements"][0]["glyph"] = "<\x07&>"
+        p0 = list(self.profile.island_to_screen(0.28, -0.58))
+        p1 = list(self.profile.island_to_screen(0.55, -0.62))
+        p2 = list(self.profile.island_to_screen(0.80, -0.02))
+        plan_copy["moves"].append(
+            {
+                "step": 999,
+                "action": "STAGE",
+                "uid": "synth_detour",
+                "item_name": "Detour & Stage <Test>",
+                "stash_detour": True,
+                "waypoints_screen": [p0, p1, p2],
+                "waypoints_island": [[0.28, -0.58], [0.55, -0.62], [0.80, -0.02]],
+            }
+        )
+        snapshot_before = copy.deepcopy(plan_copy)
+
+        svg_str = fgs.render_layout_svg(
+            plan_copy,
+            width=960,
+            height=2136,
+            title='Layout\x00\x0b\x1b[32m <Test> & "Preview"\x1f',
+        )
+        # Input plan_result must never be mutated
+        self.assertEqual(plan_copy, snapshot_before)
+        # Illegal XML 1.0 control bytes must be stripped cleanly
+        self.assertNotIn("\x00", svg_str)
+        self.assertNotIn("\x0b", svg_str)
+        self.assertNotIn("\x1b", svg_str)
+
+        # Must parse as strictly valid XML SVG with expected vector geometry layers
+        root = ET.fromstring(svg_str)
+        self.assertTrue(root.tag.endswith("}svg"))
+        self.assertEqual(root.attrib["width"], "960")
+        self.assertEqual(root.attrib["height"], "2136")
+        self.assertIn("viewBox", root.attrib)
+        self.assertNotIn("https://", svg_str)
+        self.assertNotIn("http://fonts", svg_str)
+
+        ids = {el.attrib.get("id") for el in root.iter() if "id" in el.attrib}
+        for req_id in (
+            "island-boundary",
+            "isometric-grid",
+            "house-core",
+            "house-clearance-ring",
+            "stash-core",
+            "stash-clearance-ring",
+            "layer-routes",
+            "layer-placements",
+            "legend",
+        ):
+            self.assertIn(req_id, ids, f"Missing expected SVG element id={req_id}")
+
+        classes = {el.attrib.get("class") for el in root.iter() if "class" in el.attrib}
+        for req_cls in ("item-pad", "item-clearance", "route-detour", "detour-waypoint", "nursery-spot"):
+            self.assertIn(req_cls, classes, f"Missing expected SVG class={req_cls}")
+
+        # Non-finite / bool profile fields and non-finite target_screen placements must NEVER emit NaN/Inf or misplot
+        self.assertEqual(fgs._finite_float(True, 9.0), 9.0)
+        self.assertEqual(fgs._finite_float(False, 9.0), 9.0)
+        bad_plan = copy.deepcopy(plan)
+        bad_plan["profile"]["sx"] = float("inf")
+        bad_plan["profile"]["sy"] = -10.0
+        bad_plan["profile"]["width"] = True
+        bad_plan["profile"]["island_exponent"] = 99999.0
+        bad_plan["profile"]["house"] = {"u": float("nan"), "v": float("inf"), "r": -2.0, "buffer": float("nan")}
+        bad_plan["profile"]["stash"] = {"u": 0.6, "v": -0.3, "r": float("nan"), "buffer": float("inf")}
+        bad_plan["placements"].append(
+            {
+                "uid": "nan_pad",
+                "name": "Bad NaN Pad",
+                "glyph": "X",
+                "color_family": "gold",
+                "footprint_radius": 0.05,
+                "target_screen": [float("nan"), 100.0],
+            }
+        )
+        bad_plan["placements"].append(
+            {
+                "uid": "bool_pad",
+                "name": "Bad Bool Pad",
+                "glyph": "B",
+                "color_family": "gold",
+                "footprint_radius": 0.05,
+                "target_screen": [True, 100.0],
+            }
+        )
+        bad_svg = fgs.render_layout_svg(bad_plan)
+        bad_root = ET.fromstring(bad_svg)
+        self.assertNotIn("nan", bad_svg.lower())
+        self.assertNotIn("inf", bad_svg.lower())
+        pad_count = sum(1 for el in bad_root.iter() if el.attrib.get("class") == "item-pad")
+        self.assertEqual(pad_count, len(plan["placements"]))
+
+        # Empty placements & empty moves still produce valid XML SVG
+        empty_plan = {
+            "version": fgs.__version__,
+            "pattern": "concentric",
+            "plane": "island",
+            "symmetry": 6,
+            "profile": self.profile.to_dict(),
+            "placements": [],
+            "moves": [],
+            "metrics": {"active_moves": 0, "stash_detours": 0, "cycles_broken": 0, "seeds_reverted": 0},
+        }
+        empty_root = ET.fromstring(fgs.render_layout_svg(empty_plan))
+        self.assertTrue(empty_root.tag.endswith("}svg"))
+
+        # Invalid width/height rejected cleanly
+        with self.assertRaises(ValueError):
+            fgs.render_layout_svg(plan, width=0)
+        with self.assertRaises(ValueError):
+            fgs.render_layout_svg(plan, height=-100)
+
+        # Atomic export via export_svg & benchmark --export-svg / --export-svg-dir (separately) in /tmp
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            single_svg = td_p / "nested" / "preview.svg"
+            fgs.export_svg(plan, single_svg)
+            self.assertTrue(single_svg.exists())
+            ET.fromstring(single_svg.read_text(encoding="utf-8"))
+            self.assertEqual([p.name for p in single_svg.parent.iterdir()], ["preview.svg"])
+
+            bench_single = td_p / "first.svg"
+            buf_single = io.StringIO()
+            with redirect_stdout(buf_single):
+                rc_s = fgs.main([
+                    "benchmark",
+                    "--patterns", "concentric,phyllotaxis",
+                    "--rounds", "1",
+                    "--export-svg", str(bench_single),
+                    "--json",
+                ])
+            self.assertEqual(rc_s, 0)
+            rep_s = json.loads(buf_single.getvalue())
+            self.assertTrue(bench_single.exists())
+            ET.fromstring(bench_single.read_text(encoding="utf-8"))
+            self.assertEqual(rep_s["exported_svgs"], {"concentric": str(bench_single)})
+
+            svg_dir = td_p / "bench_svgs"
+            buf_dir = io.StringIO()
+            with redirect_stdout(buf_dir):
+                rc_d = fgs.main([
+                    "benchmark",
+                    "--patterns", "concentric,phyllotaxis",
+                    "--rounds", "1",
+                    "--export-svg-dir", str(svg_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc_d, 0)
+            rep_d = json.loads(buf_dir.getvalue())
+            self.assertTrue((svg_dir / "concentric.svg").exists())
+            self.assertTrue((svg_dir / "phyllotaxis.svg").exists())
+            ET.fromstring((svg_dir / "phyllotaxis.svg").read_text(encoding="utf-8"))
+            self.assertEqual(
+                rep_d["exported_svgs"],
+                {
+                    "concentric": str(svg_dir / "concentric.svg"),
+                    "phyllotaxis": str(svg_dir / "phyllotaxis.svg"),
+                },
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
