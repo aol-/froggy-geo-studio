@@ -147,11 +147,19 @@ public final class FroggyCore {
         }
 
         public boolean isInsideIsland(double u, double v, double r, double edgeMargin) {
-            return superellipseNorm(u, v) <= (islandRadius - r - edgeMargin);
+            double limit = islandRadius - r - edgeMargin;
+            if (limit <= 0.0) return false;
+            double au = Math.abs(u), av = Math.abs(v);
+            if (au > limit || av > limit) return false;
+            if (islandExponent >= 2.0 && Math.max(au, av) * 1.414213562374 <= limit) return true;
+            return superellipseNorm(u, v) <= limit;
         }
 
         public double[] clampToIsland(double u, double v, double r, double edgeMargin) {
             double limit = Math.max(0.05, islandRadius - r - edgeMargin);
+            if (islandExponent >= 2.0 && Math.max(Math.abs(u), Math.abs(v)) * 1.414213562374 <= limit) {
+                return new double[] { u, v };
+            }
             double norm = superellipseNorm(u, v);
             if (norm > limit && norm > 1e-12) {
                 double scale = limit / norm;
@@ -338,12 +346,30 @@ public final class FroggyCore {
         public final double totalDragPx;
         public final double dragSavedPct;
         public final int seedsReverted;
+        public final double solveTimeMs;
+        public final double minPairwiseClearance;
+        public final double minStashClearance;
+        public final double densityScale;
+        public final int routeCacheHits;
+        public final int patternCacheHits;
 
         public OptimizationPlan(
                 List<MoveStep> moves, List<MoveStep> noOps,
                 List<double[]> finalTargetsIsland, List<Double> finalRadii,
                 int totalItems, int cyclesBroken, int stashDetours, int drawerPanWarnings,
                 double totalDragPx, double dragSavedPct, int seedsReverted) {
+            this(moves, noOps, finalTargetsIsland, finalRadii, totalItems, cyclesBroken, stashDetours,
+                    drawerPanWarnings, totalDragPx, dragSavedPct, seedsReverted,
+                    0.0, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1.0, 0, 0);
+        }
+
+        public OptimizationPlan(
+                List<MoveStep> moves, List<MoveStep> noOps,
+                List<double[]> finalTargetsIsland, List<Double> finalRadii,
+                int totalItems, int cyclesBroken, int stashDetours, int drawerPanWarnings,
+                double totalDragPx, double dragSavedPct, int seedsReverted,
+                double solveTimeMs, double minPairwiseClearance, double minStashClearance,
+                double densityScale, int routeCacheHits, int patternCacheHits) {
             this.moves = moves;
             this.noOps = noOps;
             this.finalTargetsIsland = finalTargetsIsland;
@@ -355,7 +381,49 @@ public final class FroggyCore {
             this.totalDragPx = totalDragPx;
             this.dragSavedPct = dragSavedPct;
             this.seedsReverted = seedsReverted;
+            this.solveTimeMs = solveTimeMs;
+            this.minPairwiseClearance = minPairwiseClearance;
+            this.minStashClearance = minStashClearance;
+            this.densityScale = densityScale;
+            this.routeCacheHits = routeCacheHits;
+            this.patternCacheHits = patternCacheHits;
         }
+    }
+
+    // Bounded LRU caches for route & pattern slot synthesis (synchronized for thread safety)
+    private static final int ROUTE_CACHE_MAX = 1024;
+    private static final int PATTERN_CACHE_MAX = 32;
+    private static final Map<String, StashRoute> ROUTE_CACHE =
+            new LinkedHashMap<String, StashRoute>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, StashRoute> eldest) {
+                    return size() > ROUTE_CACHE_MAX;
+                }
+            };
+    private static final Map<String, List<PatternSlot>> PATTERN_CACHE =
+            new LinkedHashMap<String, List<PatternSlot>>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<PatternSlot>> eldest) {
+                    return size() > PATTERN_CACHE_MAX;
+                }
+            };
+    private static int routeCacheHits = 0;
+    private static int routeCacheMisses = 0;
+    private static int patternCacheHits = 0;
+    private static int patternCacheMisses = 0;
+
+    public static synchronized int getRouteCacheHits() { return routeCacheHits; }
+    public static synchronized int getRouteCacheMisses() { return routeCacheMisses; }
+    public static synchronized int getPatternCacheHits() { return patternCacheHits; }
+    public static synchronized int getPatternCacheMisses() { return patternCacheMisses; }
+
+    public static synchronized void clearCaches() {
+        ROUTE_CACHE.clear();
+        PATTERN_CACHE.clear();
+        routeCacheHits = 0;
+        routeCacheMisses = 0;
+        patternCacheHits = 0;
+        patternCacheMisses = 0;
     }
 
     // -------------------------------------------------------------------------
@@ -1143,6 +1211,19 @@ public final class FroggyCore {
         int effIters = Math.max(maxIters, Math.min(720, 320 + n * 2));
         int springCutoff = (int) (effIters * 0.55);
         CircleObstacle[] obstacles = new CircleObstacle[] { profile.house, profile.stash };
+        double maxR = 0.0;
+        for (int i = 0; i < n; i++) {
+            if (radii[i] > maxR) maxR = radii[i];
+        }
+        boolean useGrid = n >= 40;
+        double invCell = useGrid ? 1.0 / Math.max(0.05, 2.0 * maxR + margin) : 0.0;
+        final int[][] fwdOffsets = new int[][] { { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 } };
+        double[] anchorU = new double[n];
+        double[] anchorV = new double[n];
+        for (int i = 0; i < n; i++) {
+            anchorU[i] = anchors.get(i)[0];
+            anchorV[i] = anchors.get(i)[1];
+        }
 
         for (int it = 0; it < effIters; it++) {
             double spring = (it < springCutoff) ? 0.14 * (1.0 - (double) it / springCutoff) : 0.0;
@@ -1150,35 +1231,128 @@ public final class FroggyCore {
 
             if (spring > 0.0) {
                 for (int i = 0; i < n; i++) {
-                    pts[i][0] += (anchors.get(i)[0] - pts[i][0]) * spring;
-                    pts[i][1] += (anchors.get(i)[1] - pts[i][1]) * spring;
+                    pts[i][0] += (anchorU[i] - pts[i][0]) * spring;
+                    pts[i][1] += (anchorV[i] - pts[i][1]) * spring;
                 }
             }
 
-            for (int i = 0; i < n; i++) {
-                double ri = radii[i];
-                for (int j = i + 1; j < n; j++) {
-                    double dx = pts[j][0] - pts[i][0];
-                    double dy = pts[j][1] - pts[i][1];
-                    double d = Math.hypot(dx, dy);
-                    double minD = ri + radii[j] + margin;
-                    if (d < minD) {
-                        double overlap = minD - d;
-                        if (overlap > maxViolation) maxViolation = overlap;
-                        double ux, uy;
-                        if (d < 1e-9) {
-                            double ang = ((i * 37 + j * 17 + it) % 360) * (Math.PI / 180.0);
-                            ux = Math.cos(ang);
-                            uy = Math.sin(ang);
-                        } else {
-                            ux = dx / d;
-                            uy = dy / d;
+            if (useGrid) {
+                Map<Long, List<Integer>> grid = new HashMap<>(n * 2);
+                for (int i = 0; i < n; i++) {
+                    int gx = (int) Math.floor(pts[i][0] * invCell);
+                    int gy = (int) Math.floor(pts[i][1] * invCell);
+                    long key = (((long) gx) << 32) ^ (gy & 0xFFFFFFFFL);
+                    List<Integer> cell = grid.get(key);
+                    if (cell == null) {
+                        cell = new ArrayList<>(4);
+                        grid.put(key, cell);
+                    }
+                    cell.add(i);
+                }
+                for (Map.Entry<Long, List<Integer>> entry : grid.entrySet()) {
+                    long key = entry.getKey();
+                    int gx = (int) (key >> 32);
+                    int gy = (int) key;
+                    List<Integer> cell = entry.getValue();
+                    int clen = cell.size();
+                    for (int aIdx = 0; aIdx < clen; aIdx++) {
+                        int i = cell.get(aIdx);
+                        double ri = radii[i];
+                        for (int bIdx = aIdx + 1; bIdx < clen; bIdx++) {
+                            int j = cell.get(bIdx);
+                            double dx = pts[j][0] - pts[i][0];
+                            double dy = pts[j][1] - pts[i][1];
+                            double minD = ri + radii[j] + margin;
+                            double dSq = dx * dx + dy * dy;
+                            if (dSq < minD * minD) {
+                                double d = Math.sqrt(dSq);
+                                double overlap = minD - d;
+                                if (overlap > maxViolation) maxViolation = overlap;
+                                double ux, uy;
+                                if (d < 1e-9) {
+                                    double ang = ((i * 37 + j * 17 + it) % 360) * (Math.PI / 180.0);
+                                    ux = Math.cos(ang);
+                                    uy = Math.sin(ang);
+                                } else {
+                                    double invD = 1.0 / d;
+                                    ux = dx * invD;
+                                    uy = dy * invD;
+                                }
+                                double push = overlap * 0.54;
+                                pts[i][0] -= ux * push;
+                                pts[i][1] -= uy * push;
+                                pts[j][0] += ux * push;
+                                pts[j][1] += uy * push;
+                            }
                         }
-                        double push = overlap * 0.54;
-                        pts[i][0] -= ux * push;
-                        pts[i][1] -= uy * push;
-                        pts[j][0] += ux * push;
-                        pts[j][1] += uy * push;
+                    }
+                    for (int[] off : fwdOffsets) {
+                        long nbKey = (((long) (gx + off[0])) << 32) ^ ((gy + off[1]) & 0xFFFFFFFFL);
+                        List<Integer> nb = grid.get(nbKey);
+                        if (nb == null) continue;
+                        int nlen = nb.size();
+                        for (int aIdx = 0; aIdx < clen; aIdx++) {
+                            int i = cell.get(aIdx);
+                            double ri = radii[i];
+                            for (int bIdx = 0; bIdx < nlen; bIdx++) {
+                                int j = nb.get(bIdx);
+                                double dx = pts[j][0] - pts[i][0];
+                                double dy = pts[j][1] - pts[i][1];
+                                double minD = ri + radii[j] + margin;
+                                double dSq = dx * dx + dy * dy;
+                                if (dSq < minD * minD) {
+                                    double d = Math.sqrt(dSq);
+                                    double overlap = minD - d;
+                                    if (overlap > maxViolation) maxViolation = overlap;
+                                    double ux, uy;
+                                    if (d < 1e-9) {
+                                        int lo = Math.min(i, j), hi = Math.max(i, j);
+                                        double ang = ((lo * 37 + hi * 17 + it) % 360) * (Math.PI / 180.0);
+                                        ux = Math.cos(ang);
+                                        uy = Math.sin(ang);
+                                    } else {
+                                        double invD = 1.0 / d;
+                                        ux = dx * invD;
+                                        uy = dy * invD;
+                                    }
+                                    double push = overlap * 0.54;
+                                    pts[i][0] -= ux * push;
+                                    pts[i][1] -= uy * push;
+                                    pts[j][0] += ux * push;
+                                    pts[j][1] += uy * push;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    double ri = radii[i];
+                    for (int j = i + 1; j < n; j++) {
+                        double dx = pts[j][0] - pts[i][0];
+                        double dy = pts[j][1] - pts[i][1];
+                        double minD = ri + radii[j] + margin;
+                        double dSq = dx * dx + dy * dy;
+                        if (dSq < minD * minD) {
+                            double d = Math.sqrt(dSq);
+                            double overlap = minD - d;
+                            if (overlap > maxViolation) maxViolation = overlap;
+                            double ux, uy;
+                            if (d < 1e-9) {
+                                double ang = ((i * 37 + j * 17 + it) % 360) * (Math.PI / 180.0);
+                                ux = Math.cos(ang);
+                                uy = Math.sin(ang);
+                            } else {
+                                double invD = 1.0 / d;
+                                ux = dx * invD;
+                                uy = dy * invD;
+                            }
+                            double push = overlap * 0.54;
+                            pts[i][0] -= ux * push;
+                            pts[i][1] -= uy * push;
+                            pts[j][0] += ux * push;
+                            pts[j][1] += uy * push;
+                        }
                     }
                 }
             }
@@ -1188,9 +1362,10 @@ public final class FroggyCore {
                 for (CircleObstacle obs : obstacles) {
                     double dx = pts[i][0] - obs.u;
                     double dy = pts[i][1] - obs.v;
-                    double d = Math.hypot(dx, dy);
                     double minD = obs.effectiveR() + ri + margin;
-                    if (d < minD) {
+                    double dSq = dx * dx + dy * dy;
+                    if (dSq < minD * minD) {
+                        double d = Math.sqrt(dSq);
                         double overlap = minD - d;
                         if (overlap > maxViolation) maxViolation = overlap;
                         double ux, uy;
@@ -1199,8 +1374,9 @@ public final class FroggyCore {
                             ux = Math.cos(ang);
                             uy = Math.sin(ang);
                         } else {
-                            ux = dx / d;
-                            uy = dy / d;
+                            double invD = 1.0 / d;
+                            ux = dx * invD;
+                            uy = dy * invD;
                         }
                         pts[i][0] = obs.u + ux * (minD + 0.001);
                         pts[i][1] = obs.v + uy * (minD + 0.001);
@@ -1235,10 +1411,55 @@ public final class FroggyCore {
         return Math.max(0.14, Math.min(1.0, Math.sqrt(0.38 / pureArea)));
     }
 
+    private static String buildPatternCacheKey(
+            List<ItemSpec> items, String pattern, IslandProfile profile, int symmetry, String normPlane) {
+        StringBuilder sb = new StringBuilder(items.size() * 24 + 96);
+        sb.append(pattern).append('|').append(symmetry).append('|').append(normPlane).append('|')
+                .append(profile.width).append('x').append(profile.height).append('|')
+                .append(Math.round(profile.cx * 10)).append(',').append(Math.round(profile.cy * 10)).append(',')
+                .append(Math.round(profile.sx * 10)).append(',').append(Math.round(profile.sy * 10)).append('|')
+                .append(Math.round(profile.islandRadius * 10000)).append(',')
+                .append(Math.round(profile.islandExponent * 1000)).append('|')
+                .append(Math.round(profile.house.u * 10000)).append(',').append(Math.round(profile.house.v * 10000)).append(',')
+                .append(Math.round(profile.house.effectiveR() * 10000)).append('|')
+                .append(Math.round(profile.stash.u * 10000)).append(',').append(Math.round(profile.stash.v * 10000)).append(',')
+                .append(Math.round(profile.stash.effectiveR() * 10000)).append('|');
+        for (ItemSpec it : items) {
+            sb.append(it.id).append(':')
+                    .append(Math.round(it.footprintRadius * 10000)).append(':')
+                    .append(it.heightTier).append(':')
+                    .append(it.category).append(':')
+                    .append(it.colorFamily).append(';');
+        }
+        return sb.toString();
+    }
+
+    private static List<PatternSlot> cloneSlots(List<PatternSlot> src) {
+        List<PatternSlot> copy = new ArrayList<>(src.size());
+        for (PatternSlot s : src) {
+            copy.add(new PatternSlot(
+                    s.slotId, s.u, s.v, s.anchorU, s.anchorV,
+                    s.expectedTier, s.expectedCategory, s.expectedColor,
+                    s.zoneLabel, s.ringOrArm, s.rHint
+            ));
+        }
+        return copy;
+    }
+
     public static List<PatternSlot> generatePatternSlots(
             List<ItemSpec> items, String pattern, IslandProfile profile, int symmetry, String plane) {
         if (items == null || items.isEmpty()) return Collections.emptyList();
         String normPlane = "screen".equals(plane) ? "screen" : "island";
+        String cacheKey = buildPatternCacheKey(items, pattern, profile, symmetry, normPlane);
+        synchronized (FroggyCore.class) {
+            List<PatternSlot> cached = PATTERN_CACHE.get(cacheKey);
+            if (cached != null) {
+                patternCacheHits++;
+                return cloneSlots(cached);
+            }
+            patternCacheMisses++;
+        }
+
         List<PatternSlot> slots;
         switch (pattern) {
             case "concentric":
@@ -1283,6 +1504,9 @@ public final class FroggyCore {
         for (int i = 0; i < n; i++) {
             slots.get(i).u = relaxed.get(i)[0];
             slots.get(i).v = relaxed.get(i)[1];
+        }
+        synchronized (FroggyCore.class) {
+            PATTERN_CACHE.put(cacheKey, cloneSlots(slots));
         }
         return slots;
     }
@@ -1455,6 +1679,17 @@ public final class FroggyCore {
         }
     }
 
+    private static StashRoute cloneRoute(StashRoute r, double[] pStart, double[] pEnd) {
+        List<double[]> pts = new ArrayList<>(r.waypointsIsland.size());
+        pts.add(pStart);
+        for (int k = 1; k < r.waypointsIsland.size() - 1; k++) {
+            double[] wp = r.waypointsIsland.get(k);
+            pts.add(new double[] { wp[0], wp[1] });
+        }
+        pts.add(pEnd);
+        return new StashRoute(pts, r.detoured);
+    }
+
     public static StashRoute routeAroundStash(
             double[] pStart, double[] pEnd, double rItem, IslandProfile profile) {
         double su = profile.stash.u;
@@ -1464,6 +1699,22 @@ public final class FroggyCore {
         double d0 = pointToSegmentDistance(su, sv, pStart[0], pStart[1], pEnd[0], pEnd[1]);
         if (d0 >= safeR) {
             return new StashRoute(Arrays.asList(pStart, pEnd), false);
+        }
+
+        String routeKey = Math.round(pStart[0] * 10000) + "," + Math.round(pStart[1] * 10000) + ">"
+                + Math.round(pEnd[0] * 10000) + "," + Math.round(pEnd[1] * 10000) + "|"
+                + Math.round(rItem * 10000) + "|"
+                + Math.round(su * 10000) + "," + Math.round(sv * 10000) + "," + Math.round(profile.stash.effectiveR() * 10000)
+                + "|" + Math.round(profile.house.u * 10000) + "," + Math.round(profile.house.v * 10000) + "," + Math.round(profile.house.effectiveR() * 10000)
+                + "|" + Math.round(profile.islandRadius * 10000) + "," + Math.round(profile.islandExponent * 1000)
+                + "|" + profile.width + "x" + profile.height;
+        synchronized (FroggyCore.class) {
+            StashRoute cached = ROUTE_CACHE.get(routeKey);
+            if (cached != null) {
+                routeCacheHits++;
+                return cloneRoute(cached, pStart, pEnd);
+            }
+            routeCacheMisses++;
         }
 
         double dx = pEnd[0] - pStart[0];
@@ -1492,7 +1743,11 @@ public final class FroggyCore {
                 }
             }
             if (bestPath != null) {
-                return new StashRoute(bestPath, true);
+                StashRoute res = new StashRoute(bestPath, true);
+                synchronized (FroggyCore.class) {
+                    ROUTE_CACHE.put(routeKey, cloneRoute(res, new double[] { pStart[0], pStart[1] }, new double[] { pEnd[0], pEnd[1] }));
+                }
+                return res;
             }
         }
 
@@ -1554,7 +1809,11 @@ public final class FroggyCore {
                 bestArc = pruned;
             }
         }
-        return new StashRoute(bestArc != null ? bestArc : Arrays.asList(pStart, pEnd), true);
+        StashRoute arcRes = new StashRoute(bestArc != null ? bestArc : Arrays.asList(pStart, pEnd), true);
+        synchronized (FroggyCore.class) {
+            ROUTE_CACHE.put(routeKey, cloneRoute(arcRes, new double[] { pStart[0], pStart[1] }, new double[] { pEnd[0], pEnd[1] }));
+        }
+        return arcRes;
     }
 
     private static double[] findStagingSpot(
@@ -1585,6 +1844,18 @@ public final class FroggyCore {
             }
         }
 
+        // Pre-filter valid candidates once instead of re-evaluating superellipseNorm in all 6 passes
+        List<double[]> validCands = new ArrayList<>(candidates.size() / 2);
+        for (double[] cand : candidates) {
+            double u = cand[0], v = cand[1];
+            if (profile.isValidSpot(u, v, moverR, 0.001)) {
+                double inDrawerFlag = profile.inBottomDrawerZone(u, v) ? 1.0 : 0.0;
+                double stashD = profile.stashClearance(u, v, moverR);
+                double origD = Math.hypot(u - ou, v - ov);
+                validCands.add(new double[] { u, v, inDrawerFlag, stashD, origD });
+            }
+        }
+
         double[][] passes = new double[][] {
                 { 1, 1, margin },
                 { 1, 0, margin },
@@ -1598,18 +1869,25 @@ public final class FroggyCore {
             boolean checkTargets = pass[0] > 0.5;
             boolean checkDrawer = pass[1] > 0.5;
             double pad = pass[2];
+            double reqMargin = Math.min(0.004, Math.max(0.001, pad));
             double[] bestPt = null;
             double bestScore = Double.POSITIVE_INFINITY;
 
-            for (double[] cand : candidates) {
-                double u = cand[0], v = cand[1];
-                if (!profile.isValidSpot(u, v, moverR, Math.min(0.004, Math.max(0.001, pad)))) continue;
-                if (checkDrawer && profile.inBottomDrawerZone(u, v)) continue;
+            for (double[] vc : validCands) {
+                double u = vc[0], v = vc[1];
+                if (checkDrawer && vc[2] > 0.5) continue;
+                if (reqMargin > 0.001 && !profile.isValidSpot(u, v, moverR, reqMargin)) continue;
+
+                double score = vc[4] + (vc[3] < 0.08 ? 0.25 : 0.0);
+                if (score >= bestScore) continue;
 
                 boolean hitsLive = false;
                 for (int j = 0; j < livePos.length; j++) {
                     if (j == moverIdx || livePos[j] == null) continue;
-                    if (Math.hypot(u - livePos[j][0], v - livePos[j][1]) < moverR + radii[j] + pad) {
+                    double dx = u - livePos[j][0];
+                    double dy = v - livePos[j][1];
+                    double lim = moverR + radii[j] + pad;
+                    if (dx * dx + dy * dy < lim * lim) {
                         hitsLive = true;
                         break;
                     }
@@ -1619,7 +1897,10 @@ public final class FroggyCore {
                 if (checkTargets) {
                     boolean hitsTarget = false;
                     for (double[] av : avoidTargets) {
-                        if (Math.hypot(u - av[0], v - av[1]) < moverR + av[2] + pad) {
+                        double dx = u - av[0];
+                        double dy = v - av[1];
+                        double lim = moverR + av[2] + pad;
+                        if (dx * dx + dy * dy < lim * lim) {
                             hitsTarget = true;
                             break;
                         }
@@ -1627,12 +1908,8 @@ public final class FroggyCore {
                     if (hitsTarget) continue;
                 }
 
-                double stashD = profile.stashClearance(u, v, moverR);
-                double score = Math.hypot(u - ou, v - ov) + (stashD < 0.08 ? 0.25 : 0.0);
-                if (score < bestScore) {
-                    bestScore = score;
-                    bestPt = cand;
-                }
+                bestScore = score;
+                bestPt = new double[] { u, v };
             }
             if (bestPt != null) return bestPt;
         }
@@ -1671,7 +1948,10 @@ public final class FroggyCore {
         double ri = radii[i];
         for (int j = 0; j < livePos.length; j++) {
             if (j == i || livePos[j] == null) continue;
-            if (Math.hypot(tu - livePos[j][0], tv - livePos[j][1]) < ri + radii[j] + liveMargin) {
+            double dx = tu - livePos[j][0];
+            double dy = tv - livePos[j][1];
+            double lim = ri + radii[j] + liveMargin;
+            if (dx * dx + dy * dy < lim * lim) {
                 return false;
             }
         }
@@ -1685,7 +1965,10 @@ public final class FroggyCore {
         List<Integer> res = new ArrayList<>();
         for (int j = 0; j < livePos.length; j++) {
             if (j == i || livePos[j] == null) continue;
-            if (Math.hypot(tu - livePos[j][0], tv - livePos[j][1]) < ri + radii[j] + liveMargin) {
+            double dx = tu - livePos[j][0];
+            double dy = tv - livePos[j][1];
+            double lim = ri + radii[j] + liveMargin;
+            if (dx * dx + dy * dy < lim * lim) {
                 res.add(j);
             }
         }
@@ -1701,6 +1984,9 @@ public final class FroggyCore {
         if (placedItems == null || placedItems.isEmpty()) {
             throw new IllegalArgumentException("No ornamentals provided to optimize.");
         }
+        long tStartNs = System.nanoTime();
+        int routeHitsBefore = getRouteCacheHits();
+        int patHitsBefore = getPatternCacheHits();
         int n = placedItems.size();
         List<ItemSpec> rawItems = new ArrayList<>(n);
         for (PlacedItem pi : placedItems) rawItems.add(pi.item);
@@ -1726,26 +2012,46 @@ public final class FroggyCore {
 
         List<PatternSlot> slots = generatePatternSlots(catItems, pattern, profile, symmetry, plane);
 
+        // Precompute slot screen coords & penalties once in O(N) instead of O(N^2)
+        double[] slotSx = new double[n];
+        double[] slotSy = new double[n];
+        double[] slotDrawerPen = new double[n];
+        int[] slotTiers = new int[n];
+        String[] slotCats = new String[n];
+        String[] slotCols = new String[n];
+        double[] slotRHints = new double[n];
+        for (int j = 0; j < n; j++) {
+            PatternSlot sl = slots.get(j);
+            double[] endScreen = profile.islandToScreen(sl.u, sl.v);
+            slotSx[j] = endScreen[0];
+            slotSy[j] = endScreen[1];
+            slotDrawerPen[j] = (endScreen[1] >= profile.bottomDrawerY) ? 75.0 : 0.0;
+            slotTiers[j] = sl.expectedTier;
+            slotCats[j] = sl.expectedCategory;
+            slotCols[j] = sl.expectedColor;
+            slotRHints[j] = sl.rHint;
+        }
+
         double[][] costMatrix = new double[n][n];
         double naiveDragPx = 0.0;
         for (int i = 0; i < n; i++) {
             PlacedItem pi = workingItems.get(i);
+            ItemSpec it = pi.item;
             double[] startScreen = pi.placed
                     ? profile.islandToScreen(pi.startU, pi.startV)
                     : new double[] { profile.cx, profile.bottomDrawerY };
+            double sxStart = startScreen[0], syStart = startScreen[1];
+            double dragWeight = pi.placed ? 1.0 : 0.15;
+            double[] row = costMatrix[i];
             for (int j = 0; j < n; j++) {
-                PatternSlot sl = slots.get(j);
-                double[] endScreen = profile.islandToScreen(sl.u, sl.v);
-                double distPx = Math.hypot(endScreen[0] - startScreen[0], endScreen[1] - startScreen[1]);
+                double distPx = Math.hypot(slotSx[j] - sxStart, slotSy[j] - syStart);
                 if (i == j && pi.placed) naiveDragPx += distPx;
 
-                double tierPen = Math.abs(pi.item.heightTier - sl.expectedTier) * 260.0;
-                double catPen = pi.item.category.equals(sl.expectedCategory) ? 0.0 : 190.0;
-                double colorPen = pi.item.colorFamily.equals(sl.expectedColor) ? 0.0 : 55.0;
-                double radPen = Math.abs(pi.item.footprintRadius - sl.rHint) * 2200.0;
-                double drawerPen = profile.inBottomDrawerZone(sl.u, sl.v) ? 75.0 : 0.0;
-                double dragWeight = pi.placed ? 1.0 : 0.15;
-                costMatrix[i][j] = distPx * dragWeight + tierPen + catPen + colorPen + radPen + drawerPen;
+                double tierPen = Math.abs(it.heightTier - slotTiers[j]) * 260.0;
+                double catPen = it.category.equals(slotCats[j]) ? 0.0 : 190.0;
+                double colorPen = it.colorFamily.equals(slotCols[j]) ? 0.0 : 55.0;
+                double radPen = Math.abs(it.footprintRadius - slotRHints[j]) * 2200.0;
+                row[j] = distPx * dragWeight + tierPen + catPen + colorPen + radPen + slotDrawerPen[j];
             }
         }
 
@@ -1768,12 +2074,15 @@ public final class FroggyCore {
         double[][] targets = new double[n][2];
         double[][] livePos = new double[n][];
         double optimizedDirectPx = 0.0;
+        double minStashCl = Double.POSITIVE_INFINITY;
         List<Double> finalRadii = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             PlacedItem pi = workingItems.get(i);
             targets[i][0] = polished.get(i)[0];
             targets[i][1] = polished.get(i)[1];
             finalRadii.add(radii[i]);
+            double sCl = profile.stashClearance(targets[i][0], targets[i][1], radii[i]);
+            if (sCl < minStashCl) minStashCl = sCl;
             if (pi.placed) {
                 livePos[i] = new double[] { pi.startU, pi.startV };
                 double[] ss = profile.islandToScreen(pi.startU, pi.startV);
@@ -1783,9 +2092,25 @@ public final class FroggyCore {
                 livePos[i] = null;
             }
         }
+        double minPairCl = Double.POSITIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            for (int j = i + 1; j < n; j++) {
+                double cl = Math.hypot(targets[i][0] - targets[j][0], targets[i][1] - targets[j][1]) - (radii[i] + radii[j]);
+                if (cl < minPairCl) minPairCl = cl;
+            }
+        }
 
         double liveMargin = Math.max(0.0015, 0.004 * densityScale);
-        return sequenceMoves(workingItems, slots, assign, targets, livePos, radii, finalRadii, profile, naiveDragPx, optimizedDirectPx, liveMargin);
+        OptimizationPlan basePlan = sequenceMoves(workingItems, slots, assign, targets, livePos, radii, finalRadii, profile, naiveDragPx, optimizedDirectPx, liveMargin);
+        double solveMs = (System.nanoTime() - tStartNs) / 1_000_000.0;
+        return new OptimizationPlan(
+                basePlan.moves, basePlan.noOps, basePlan.finalTargetsIsland, basePlan.finalRadii,
+                basePlan.totalItems, basePlan.cyclesBroken, basePlan.stashDetours, basePlan.drawerPanWarnings,
+                basePlan.totalDragPx, basePlan.dragSavedPct, basePlan.seedsReverted,
+                solveMs, minPairCl, minStashCl, densityScale,
+                getRouteCacheHits() - routeHitsBefore,
+                getPatternCacheHits() - patHitsBefore
+        );
     }
 
     /**

@@ -33,6 +33,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zlib
@@ -110,6 +111,10 @@ class PurePngImage:
         return self.get_rgb_ds(dx, dy)
 
 
+MAX_PNG_DIM = 8192
+MAX_PNG_PIXELS = 24_000_000
+
+
 def decode_png_rgba(png_bytes: bytes, downsample: int = 4) -> PurePngImage:
     """
     Decode 8-bit RGB (color_type=2) or RGBA (color_type=6) PNG bytes using pure
@@ -126,9 +131,13 @@ def decode_png_rgba(png_bytes: bytes, downsample: int = 4) -> PurePngImage:
     while pos + 8 <= len(png_bytes):
         length, ctype = struct.unpack(">I4s", png_bytes[pos : pos + 8])
         pos += 8
+        if pos + length + 4 > len(png_bytes):
+            raise ValueError(f"Truncated PNG chunk '{ctype.decode('latin-1', errors='replace')}' (len={length}).")
         chunk_data = png_bytes[pos : pos + length]
         pos += length + 4  # skip CRC
         if ctype == b"IHDR":
+            if len(chunk_data) < 13:
+                raise ValueError("Truncated PNG IHDR chunk.")
             orig_w, orig_h, bit_depth, color_type, comp, flt, interlace = struct.unpack(
                 ">IIBBBBB", chunk_data[:13]
             )
@@ -136,6 +145,8 @@ def decode_png_rgba(png_bytes: bytes, downsample: int = 4) -> PurePngImage:
                 raise ValueError(
                     f"Unsupported PNG format (bit_depth={bit_depth}, color_type={color_type}, interlace={interlace})."
                 )
+            if orig_w > MAX_PNG_DIM or orig_h > MAX_PNG_DIM or orig_w * orig_h > MAX_PNG_PIXELS:
+                raise ValueError(f"PNG dimensions {orig_w}x{orig_h} exceed safety limits.")
         elif ctype == b"IDAT":
             idat_parts.append(chunk_data)
         elif ctype == b"IEND":
@@ -144,9 +155,18 @@ def decode_png_rgba(png_bytes: bytes, downsample: int = 4) -> PurePngImage:
     if orig_w <= 0 or orig_h <= 0 or not idat_parts:
         raise ValueError("Incomplete PNG data (missing IHDR or IDAT).")
 
-    raw = zlib.decompress(b"".join(idat_parts))
     bpp = 4 if color_type == 6 else 3
     stride = orig_w * bpp
+    max_expected = orig_h * (1 + stride)
+    decomp = zlib.decompressobj()
+    raw = decomp.decompress(b"".join(idat_parts), max_expected + 1)
+    if len(raw) > max_expected or decomp.unconsumed_tail:
+        raise ValueError("PNG IDAT decompressed payload exceeds expected image size (possible zlib bomb).")
+    tail = decomp.flush(max(1, max_expected - len(raw) + 1))
+    if len(raw) + len(tail) > max_expected:
+        raise ValueError("PNG IDAT decompressed payload exceeds expected image size (possible zlib bomb).")
+    if tail:
+        raw += tail
     ds = max(1, int(downsample))
     out_w = (orig_w + ds - 1) // ds
     out_h = (orig_h + ds - 1) // ds
@@ -299,11 +319,23 @@ def save_adb_config(data: Dict[str, Any]) -> None:
         CONFIG_DIR.chmod(0o700)
     except OSError:
         pass
-    ADB_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".adb.json.", dir=str(CONFIG_DIR))
     try:
-        ADB_CONFIG_PATH.chmod(0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_name, ADB_CONFIG_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def detect_default_gateway_ip() -> Optional[str]:
@@ -1466,11 +1498,14 @@ class FroggyVisionScanner:
         mid = len(rs) // 2
         gr, gg, gb = rs[mid], gs[mid], bs[mid]
 
-        # 2. Threshold salient non-ground ornamental pixels
+        # 2. Threshold salient non-ground ornamental pixels (squared-distance avoids sqrt per pixel)
         fg_set = set()
+        thresh_sq = 52 * 52
         for pt, (r, g, b) in valid_mask.items():
-            d = math.sqrt((r - gr) ** 2 + (g - gg) ** 2 + (b - gb) ** 2)
-            if d > 52.0:
+            dr = r - gr
+            dg = g - gg
+            db = b - gb
+            if dr * dr + dg * dg + db * db > thresh_sq:
                 fg_set.add(pt)
 
         # 3. 4-connected BFS blob clustering
@@ -1872,6 +1907,7 @@ def run_autopilot(
         time.sleep(min(1.5, settle_sec * 0.6))
 
     # Capture live frame of open placement grid + bottom drawer
+    t_vision_start = time.perf_counter()
     png_bytes = adb.screencap_png()
     img = decode_png_rgba(png_bytes, downsample=4)
 
@@ -1881,10 +1917,35 @@ def run_autopilot(
         profile.house = fgs.CircleObstacle(u=house_uv[0], v=house_uv[1], r=profile.house.r)
         print(f"Auto-calibrated Mushroom House at island ({house_uv[0]:.2f}, {house_uv[1]:.2f})")
 
+    harvested_targets: List[DetectedHarvestTarget] = []
+    if mode in ("sweep", "harvest"):
+        # Optional quick currency/sparkle sweep before organizing
+        harvested_targets = FroggyVisionScanner.detect_currency_and_sparkles(img, None, profile)
+        if harvested_targets and not dry_run:
+            for tgt in harvested_targets:
+                adb.assert_froggy_foreground()
+                adb.tap(tgt.screen_x, tgt.screen_y)
+                time.sleep(0.22)
+        if mode == "harvest":
+            vision_ms = (time.perf_counter() - t_vision_start) * 1000.0
+            return {
+                "serial": serial,
+                "dry_run": dry_run,
+                "launch_note": launch_note,
+                "detected_island": 0,
+                "detected_drawer": 0,
+                "harvest_targets": len(harvested_targets),
+                "executed_moves": 0 if dry_run else len(harvested_targets),
+                "aborted": False,
+                "telemetry": {"vision_ms": round(vision_ms, 2), "solve_ms": 0.0},
+                "plan": None,
+            }
+
     detected_island = FroggyVisionScanner.detect_placed_island_blobs(img, profile) if mode in ("sweep", "auto", "island") else []
     detected_drawer = FroggyVisionScanner.detect_drawer_slots(img, profile) if mode in ("sweep", "auto", "drawer") else []
+    vision_ms = (time.perf_counter() - t_vision_start) * 1000.0
     print(
-        f"Live vision scan: {len(detected_island)} placed island item(s), "
+        f"Live vision scan ({vision_ms:.0f}ms): {len(detected_island)} placed island item(s), "
         f"{len(detected_drawer)} owned drawer slot(s) visible on page 1."
     )
 
@@ -1898,7 +1959,7 @@ def run_autopilot(
     else:
         hint_flat = []
 
-    if mode in ("auto", "island"):
+    if mode in ("sweep", "auto", "island"):
         for idx, blob in enumerate(detected_island, start=1):
             cat_it = (
                 hint_flat.pop(0)
@@ -1909,7 +1970,7 @@ def run_autopilot(
                 fgs.PlacedItem(uid=f"island_{idx}", item=cat_it, placed=True, u=blob.u, v=blob.v)
             )
 
-    if mode in ("auto", "drawer"):
+    if mode in ("sweep", "auto", "drawer"):
         # First include all detected visible drawer slots on page 1
         desired_drawer = 0
         if count is not None:
@@ -1965,8 +2026,13 @@ def run_autopilot(
             "launch_note": launch_note,
             "detected_island": len(detected_island),
             "detected_drawer": len(detected_drawer),
+            "harvest_targets": len(harvested_targets),
             "executed_moves": 0,
             "aborted": False,
+            "telemetry": {
+                "vision_ms": round(vision_ms, 2),
+                "solve_ms": plan_result["metrics"]["telemetry"]["total_solve_ms"],
+            },
             "plan": plan_result,
         }
 
@@ -2051,8 +2117,13 @@ def run_autopilot(
         "launch_note": launch_note,
         "detected_island": len(detected_island),
         "detected_drawer": len(detected_drawer),
+        "harvest_targets": len(harvested_targets),
         "executed_moves": executed,
         "aborted": aborted,
         "abort_reason": abort_reason,
+        "telemetry": {
+            "vision_ms": round(vision_ms, 2),
+            "solve_ms": plan_result["metrics"]["telemetry"]["total_solve_ms"],
+        },
         "plan": plan_result,
     }

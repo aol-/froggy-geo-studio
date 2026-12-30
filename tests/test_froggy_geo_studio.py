@@ -891,6 +891,152 @@ class TestStudioLiveHttpApi(unittest.TestCase):
         bag_slots = fap.FroggyVisionScanner.detect_drawer_slots(img_bag, prof, num_cols=6, num_rows=2)
         self.assertEqual(len(bag_slots), 12)
 
+    def test_route_and_pattern_caching_telemetry_and_doctor(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        fgs.clear_caches()
+        prof = fgs.build_device_profile("pixel-11-pro")
+        catalog = fgs.Catalog.load()
+        spec = fgs.parse_items_spec("Lamp Post:6, Owl Statue:4, Moonflower:10, Apple Tree:4", catalog)
+        placed = fgs.expand_spec_to_placed_items(spec, prof, simulate_scattered=True, seed=42)
+
+        # 1. Route cache hits and immutability
+        r1, det1 = fgs.route_around_stash((0.28, -0.58), (0.80, -0.02), 0.065, prof)
+        self.assertTrue(det1)
+        stats1 = fgs.get_cache_stats()
+        self.assertEqual(stats1["route_misses"], 1)
+        self.assertEqual(stats1["route_hits"], 0)
+        r1[1] = (999.0, 999.0)
+        r2, det2 = fgs.route_around_stash((0.28, -0.58), (0.80, -0.02), 0.065, prof)
+        self.assertTrue(det2)
+        self.assertNotEqual(r2[1], (999.0, 999.0))
+        self.assertEqual(fgs.get_cache_stats()["route_hits"], 1)
+
+        # 2. Pattern cache hit & enriched telemetry
+        plan1 = fgs.optimize_layout(placed, pattern="concentric", profile=prof, symmetry=6, plane="island")
+        plan2 = fgs.optimize_layout(placed, pattern="concentric", profile=prof, symmetry=6, plane="island")
+        tel1 = plan1["metrics"]["telemetry"]
+        tel2 = plan2["metrics"]["telemetry"]
+        self.assertFalse(tel1["pattern_cache_hit"])
+        self.assertTrue(tel2["pattern_cache_hit"])
+        self.assertGreaterEqual(tel1["total_solve_ms"], 0.0)
+        self.assertGreaterEqual(tel1["min_pairwise_clearance"], 0.004)
+        self.assertGreaterEqual(tel1["min_stash_clearance"], 0.004)
+        self.assertGreaterEqual(tel1["symmetry_score"], 0.0)
+        self.assertLessEqual(tel1["symmetry_score"], 100.0)
+
+        # 3. `doctor --json` runs cleanly and reports all 7 patterns
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fgs.main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(buf.getvalue())
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual(doc["version"], fgs.__version__)
+        self.assertEqual(len(doc["patterns"]), 7)
+        self.assertTrue(all(v["ok"] for v in doc["patterns"].values()))
+
+    def test_autopilot_sweep_mode_and_png_bomb_guard(self) -> None:
+        import struct
+        import zlib
+        import froggy_autopilot as fap
+
+        # Oversized PNG header must be rejected before zlib decompression
+        ihdr_data = struct.pack(">IIBBBBB", 20000, 20000, 8, 6, 0, 0, 0)
+        crc = zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF
+        fake_png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + struct.pack(">I", crc)
+        with self.assertRaises(ValueError):
+            fap.decode_png_rgba(fake_png)
+
+        # Small 16x16 IHDR paired with a multi-MB compressed-zero IDAT zlib bomb must be rejected cleanly
+        def _chunk(ctype: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+        small_ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 6, 0, 0, 0)
+        bomb_idat = zlib.compress(b"\x00" * (2 * 1024 * 1024), level=9)
+        bomb_png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", small_ihdr) + _chunk(b"IDAT", bomb_idat) + _chunk(b"IEND", b"")
+        with self.assertRaises(ValueError):
+            fap.decode_png_rgba(bomb_png)
+
+        # Superellipse diagonal boundary at exponent == 2.0 must never fast-accept outside limit
+        p_circ = fgs.build_device_profile(resolution="1344x2992")
+        p_circ.island_exponent = 2.0
+        lim = p_circ.island_radius - 0.004
+        diag_outside = (lim / math.sqrt(2.0)) + 1e-12
+        self.assertFalse(p_circ.is_inside_island(diag_outside, diag_outside, 0.0, 0.004))
+
+        # Changing island_exponent must separate route & pattern cache keys (no stale hits)
+        fgs.clear_caches()
+        prof_a = fgs.build_device_profile(resolution="1344x2992")
+        prof_b = fgs.build_device_profile(resolution="1344x2992")
+        prof_b.island_exponent = 2.0
+        fgs.route_around_stash((0.28, -0.58), (0.80, -0.02), 0.065, prof_a)
+        fgs.route_around_stash((0.28, -0.58), (0.80, -0.02), 0.065, prof_b)
+        st_cache = fgs.get_cache_stats()
+        self.assertEqual(st_cache["route_misses"], 2)
+        self.assertEqual(st_cache["route_hits"], 0)
+
+        # Verify mode="sweep" actually populates items and returns telemetry in dry_run
+        w, h = 336, 748
+        prof = fgs.build_device_profile(resolution=f"{w}x{h}")
+        rgba = bytearray(w * h * 4)
+        for y in range(h):
+            for x in range(w):
+                off = (y * w + x) * 4
+                if y >= int(prof.bottom_drawer_y):
+                    rgba[off : off + 4] = bytes((235, 230, 220, 255))
+                else:
+                    rgba[off : off + 4] = bytes((95, 166, 88, 255))
+        # Paint 2 island items + 1 drawer card
+        for cx, cy, col in (
+            (*prof.island_to_screen(0.30, 0.25), (255, 210, 70)),
+            (*prof.island_to_screen(-0.42, 0.32), (170, 70, 190)),
+            (w * 0.16, prof.bottom_drawer_y + (h - prof.bottom_drawer_y) * 0.45, (216, 27, 96)),
+        ):
+            ix, iy = int(round(cx)), int(round(cy))
+            for dy in range(-12, 13):
+                for dx in range(-12, 13):
+                    if dx * dx + dy * dy <= 144 and 0 <= ix + dx < w and 0 <= iy + dy < h:
+                        off = ((iy + dy) * w + (ix + dx)) * 4
+                        rgba[off : off + 4] = bytes((*col, 255))
+        sample_png = fap.encode_png_rgba(w, h, bytes(rgba))
+
+        class FakeAdb:
+            def ensure_connected(self) -> str:
+                return "127.0.0.1:5555"
+
+            def get_screen_size(self) -> tuple[int, int]:
+                return (w, h)
+
+            def assert_froggy_foreground(self) -> str:
+                return "com.google.android.googlequicksearchbox"
+
+            def uiautomator_xml(self) -> str:
+                return ""
+
+            def tap(self, _x: float, _y: float) -> None:
+                pass
+
+            def screencap_png(self) -> bytes:
+                return sample_png
+
+        res = fap.run_autopilot(
+            adb=FakeAdb(),
+            catalog=fgs.Catalog.load(),
+            pattern="concentric",
+            mode="sweep",
+            skip_launch=True,
+            countdown=0,
+            settle_sec=0.0,
+            dry_run=True,
+        )
+        self.assertTrue(res["dry_run"])
+        self.assertGreaterEqual(res["detected_island"], 2)
+        self.assertGreaterEqual(res["detected_drawer"], 1)
+        self.assertIn("telemetry", res)
+        self.assertGreaterEqual(res["telemetry"]["solve_ms"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

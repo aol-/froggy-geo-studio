@@ -36,11 +36,43 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
+
+_ROUTE_CACHE_MAX = 2048
+_PATTERN_CACHE_MAX = 64
+_CACHE_LOCK = threading.Lock()
+_ROUTE_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[Tuple[Tuple[float, float], ...], bool]]" = OrderedDict()
+_PATTERN_CACHE: "OrderedDict[Tuple[Any, ...], List[PatternSlot]]" = OrderedDict()
+_CACHE_STATS: Dict[str, int] = {
+    "route_hits": 0,
+    "route_misses": 0,
+    "pattern_hits": 0,
+    "pattern_misses": 0,
+}
+
+
+def get_cache_stats() -> Dict[str, int]:
+    """Return a snapshot of optimizer route/pattern LRU cache counters."""
+    with _CACHE_LOCK:
+        return {
+            **_CACHE_STATS,
+            "route_entries": len(_ROUTE_CACHE),
+            "pattern_entries": len(_PATTERN_CACHE),
+        }
+
+
+def clear_caches() -> None:
+    """Clear bounded route and pattern caches and reset hit/miss counters."""
+    with _CACHE_LOCK:
+        _ROUTE_CACHE.clear()
+        _PATTERN_CACHE.clear()
+        for k in _CACHE_STATS:
+            _CACHE_STATS[k] = 0
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]|\^\[\[[0-9;?]*[A-Za-z~]")
 
@@ -149,10 +181,22 @@ class IslandProfile:
         return (abs(u) ** p + abs(v) ** p) ** (1.0 / p)
 
     def is_inside_island(self, u: float, v: float, r: float = 0.0, edge_margin: float = 0.004) -> bool:
-        return self.superellipse_norm(u, v) <= (self.island_radius - r - edge_margin)
+        limit = self.island_radius - r - edge_margin
+        if limit <= 0.0:
+            return False
+        au = abs(u)
+        av = abs(v)
+        if au > limit or av > limit:
+            return False
+        # For p >= 2, max(|u|,|v|) * 2^(1/p) >= ||(u,v)||_p; strict upper bound on sqrt(2) avoids pow() calls
+        if self.island_exponent >= 2.0 and max(au, av) * 1.414213562374 <= limit:
+            return True
+        return self.superellipse_norm(u, v) <= limit
 
     def clamp_to_island(self, u: float, v: float, r: float = 0.0, edge_margin: float = 0.008) -> Tuple[float, float]:
         limit = max(0.05, self.island_radius - r - edge_margin)
+        if self.island_exponent >= 2.0 and max(abs(u), abs(v)) * 1.414213562374 <= limit:
+            return (u, v)
         norm = self.superellipse_norm(u, v)
         if norm > limit and norm > 1e-12:
             scale = limit / norm
@@ -1282,6 +1326,13 @@ def relax_positions(
 
     edge_pad = max(0.004, margin * 0.75)
     eff_iters = max(max_iters, min(720, 320 + n * 2))
+    max_r = max(radii)
+    use_spatial_grid = n >= 40
+    inv_cell = 1.0 / max(0.05, 2.0 * max_r + margin) if use_spatial_grid else 0.0
+    house = profile.house
+    stash = profile.stash
+    hu, hv, heff = house.u, house.v, house.effective_r
+    su, sv, seff = stash.u, stash.v, stash.effective_r
 
     for it in range(eff_iters):
         # Taper anchor pull to 0 in final 45% of iterations so hard geometric constraints always win
@@ -1298,38 +1349,116 @@ def relax_positions(
                 pts[i][0] += (anchors[i][0] - pts[i][0]) * spring
                 pts[i][1] += (anchors[i][1] - pts[i][1]) * spring
 
-        # 2. Pairwise footprint repulsion
-        for i in range(n):
-            ri = radii[i]
-            for j in range(i + 1, n):
-                dx = pts[j][0] - pts[i][0]
-                dy = pts[j][1] - pts[i][1]
-                d = math.hypot(dx, dy)
-                min_d = ri + radii[j] + margin
-                if d < min_d:
-                    overlap = min_d - d
-                    if overlap > max_violation:
-                        max_violation = overlap
-                    if d < 1e-9:
-                        ang = ((i * 37 + j * 17 + it) % 360) * (math.pi / 180.0)
-                        ux, uy = math.cos(ang), math.sin(ang)
-                    else:
-                        ux, uy = dx / d, dy / d
-                    push = overlap * 0.54
-                    pts[i][0] -= ux * push
-                    pts[i][1] -= uy * push
-                    pts[j][0] += ux * push
-                    pts[j][1] += uy * push
+        # 2. Pairwise footprint repulsion (2D spatial hash for N >= 40 + squared-distance fast reject)
+        if use_spatial_grid:
+            grid: Dict[Tuple[int, int], List[int]] = {}
+            for i in range(n):
+                key = (int(math.floor(pts[i][0] * inv_cell)), int(math.floor(pts[i][1] * inv_cell)))
+                bucket = grid.get(key)
+                if bucket is None:
+                    grid[key] = [i]
+                else:
+                    bucket.append(i)
+
+            for (gx, gy), cell_items in grid.items():
+                clen = len(cell_items)
+                # Pairs within the same cell
+                for a_idx in range(clen):
+                    i = cell_items[a_idx]
+                    ri = radii[i]
+                    pi = pts[i]
+                    for b_idx in range(a_idx + 1, clen):
+                        j = cell_items[b_idx]
+                        pj = pts[j]
+                        dx = pj[0] - pi[0]
+                        dy = pj[1] - pi[1]
+                        min_d = ri + radii[j] + margin
+                        d_sq = dx * dx + dy * dy
+                        if d_sq < min_d * min_d:
+                            d = math.sqrt(d_sq)
+                            overlap = min_d - d
+                            if overlap > max_violation:
+                                max_violation = overlap
+                            if d < 1e-9:
+                                ang = ((i * 37 + j * 17 + it) % 360) * (math.pi / 180.0)
+                                ux, uy = math.cos(ang), math.sin(ang)
+                            else:
+                                inv_d = 1.0 / d
+                                ux, uy = dx * inv_d, dy * inv_d
+                            push = overlap * 0.54
+                            pi[0] -= ux * push
+                            pi[1] -= uy * push
+                            pj[0] += ux * push
+                            pj[1] += uy * push
+                # Pairs with 4 forward neighbor cells so every adjacent cell pair is checked once
+                for nx_off, ny_off in ((1, 0), (-1, 1), (0, 1), (1, 1)):
+                    nb_items = grid.get((gx + nx_off, gy + ny_off))
+                    if nb_items is None:
+                        continue
+                    for i in cell_items:
+                        ri = radii[i]
+                        pi = pts[i]
+                        for j in nb_items:
+                            pj = pts[j]
+                            dx = pj[0] - pi[0]
+                            dy = pj[1] - pi[1]
+                            min_d = ri + radii[j] + margin
+                            d_sq = dx * dx + dy * dy
+                            if d_sq < min_d * min_d:
+                                d = math.sqrt(d_sq)
+                                overlap = min_d - d
+                                if overlap > max_violation:
+                                    max_violation = overlap
+                                if d < 1e-9:
+                                    lo, hi = (i, j) if i < j else (j, i)
+                                    ang = ((lo * 37 + hi * 17 + it) % 360) * (math.pi / 180.0)
+                                    ux, uy = math.cos(ang), math.sin(ang)
+                                else:
+                                    inv_d = 1.0 / d
+                                    ux, uy = dx * inv_d, dy * inv_d
+                                push = overlap * 0.54
+                                pi[0] -= ux * push
+                                pi[1] -= uy * push
+                                pj[0] += ux * push
+                                pj[1] += uy * push
+        else:
+            for i in range(n):
+                ri = radii[i]
+                pi = pts[i]
+                for j in range(i + 1, n):
+                    pj = pts[j]
+                    dx = pj[0] - pi[0]
+                    dy = pj[1] - pi[1]
+                    min_d = ri + radii[j] + margin
+                    d_sq = dx * dx + dy * dy
+                    if d_sq < min_d * min_d:
+                        d = math.sqrt(d_sq)
+                        overlap = min_d - d
+                        if overlap > max_violation:
+                            max_violation = overlap
+                        if d < 1e-9:
+                            ang = ((i * 37 + j * 17 + it) % 360) * (math.pi / 180.0)
+                            ux, uy = math.cos(ang), math.sin(ang)
+                        else:
+                            inv_d = 1.0 / d
+                            ux, uy = dx * inv_d, dy * inv_d
+                        push = overlap * 0.54
+                        pi[0] -= ux * push
+                        pi[1] -= uy * push
+                        pj[0] += ux * push
+                        pj[1] += uy * push
 
         # 3. Obstacle exclusion projection (Mushroom House & Stash hazard)
         for i in range(n):
             ri = radii[i]
-            for obs in (profile.house, profile.stash):
-                dx = pts[i][0] - obs.u
-                dy = pts[i][1] - obs.v
-                d = math.hypot(dx, dy)
-                min_d = obs.effective_r + ri + margin
-                if d < min_d:
+            pi = pts[i]
+            for obs_u, obs_v, obs_eff in ((hu, hv, heff), (su, sv, seff)):
+                dx = pi[0] - obs_u
+                dy = pi[1] - obs_v
+                min_d = obs_eff + ri + margin
+                d_sq = dx * dx + dy * dy
+                if d_sq < min_d * min_d:
+                    d = math.sqrt(d_sq)
                     overlap = min_d - d
                     if overlap > max_violation:
                         max_violation = overlap
@@ -1337,15 +1466,16 @@ def relax_positions(
                         ang = (i * GOLDEN_ANGLE) % (2.0 * math.pi)
                         ux, uy = math.cos(ang), math.sin(ang)
                     else:
-                        ux, uy = dx / d, dy / d
-                    pts[i][0] = obs.u + ux * (min_d + 0.001)
-                    pts[i][1] = obs.v + uy * (min_d + 0.001)
+                        inv_d = 1.0 / d
+                        ux, uy = dx * inv_d, dy * inv_d
+                    pi[0] = obs_u + ux * (min_d + 0.001)
+                    pi[1] = obs_v + uy * (min_d + 0.001)
 
             # 4. Superellipse island boundary clamp
-            cu, cv = profile.clamp_to_island(pts[i][0], pts[i][1], r=ri, edge_margin=edge_pad)
-            if abs(cu - pts[i][0]) > 1e-9 or abs(cv - pts[i][1]) > 1e-9:
-                max_violation = max(max_violation, math.hypot(cu - pts[i][0], cv - pts[i][1]))
-                pts[i][0], pts[i][1] = cu, cv
+            cu, cv = profile.clamp_to_island(pi[0], pi[1], r=ri, edge_margin=edge_pad)
+            if abs(cu - pi[0]) > 1e-9 or abs(cv - pi[1]) > 1e-9:
+                max_violation = max(max_violation, math.hypot(cu - pi[0], cv - pi[1]))
+                pi[0], pi[1] = cu, cv
 
         if max_violation < 1e-5 and spring == 0.0:
             break
@@ -1364,6 +1494,36 @@ def compute_density_scale(items: Sequence[CatalogItem]) -> float:
     return max(0.14, min(1.0, math.sqrt(0.38 / pure_area)))
 
 
+def _pattern_cache_key(
+    items: Sequence[CatalogItem],
+    pattern: str,
+    profile: IslandProfile,
+    symmetry: int,
+    plane: str,
+) -> Tuple[Any, ...]:
+    item_sig = tuple(
+        (it.id, round(it.footprint_radius, 4), it.height_tier, it.category, it.color_family)
+        for it in items
+    )
+    prof_sig = (
+        profile.width,
+        profile.height,
+        round(profile.cx, 1),
+        round(profile.cy, 1),
+        round(profile.sx, 1),
+        round(profile.sy, 1),
+        round(profile.island_radius, 4),
+        round(profile.island_exponent, 3),
+        round(profile.house.u, 4),
+        round(profile.house.v, 4),
+        round(profile.house.effective_r, 4),
+        round(profile.stash.u, 4),
+        round(profile.stash.v, 4),
+        round(profile.stash.effective_r, 4),
+    )
+    return (pattern, int(symmetry), plane, prof_sig, item_sig)
+
+
 def generate_pattern_slots(
     items: Sequence[CatalogItem],
     pattern: str,
@@ -1377,6 +1537,15 @@ def generate_pattern_slots(
         return []
     if plane not in ("island", "screen"):
         raise ValueError("plane must be 'island' or 'screen'")
+
+    cache_key = _pattern_cache_key(items, pattern, profile, symmetry, plane)
+    with _CACHE_LOCK:
+        cached = _PATTERN_CACHE.get(cache_key)
+        if cached is not None:
+            _PATTERN_CACHE.move_to_end(cache_key)
+            _CACHE_STATS["pattern_hits"] += 1
+            return [dataclasses.replace(s) for s in cached]
+        _CACHE_STATS["pattern_misses"] += 1
 
     if pattern == "concentric":
         slots = _generate_concentric(items, profile, symmetry, plane)
@@ -1406,6 +1575,12 @@ def generate_pattern_slots(
     )
     for s, (ru, rv) in zip(slots, relaxed):
         s.u, s.v = ru, rv
+
+    with _CACHE_LOCK:
+        _PATTERN_CACHE[cache_key] = [dataclasses.replace(s) for s in slots]
+        _PATTERN_CACHE.move_to_end(cache_key)
+        if len(_PATTERN_CACHE) > _PATTERN_CACHE_MAX:
+            _PATTERN_CACHE.popitem(last=False)
     return slots
 
 
@@ -1540,6 +1715,40 @@ def route_around_stash(
     if d0 >= safe_r:
         return ([p_start, p_end], False)
 
+    route_key = (
+        round(p_start[0], 4),
+        round(p_start[1], 4),
+        round(p_end[0], 4),
+        round(p_end[1], 4),
+        round(r_item, 4),
+        round(su, 4),
+        round(sv, 4),
+        round(profile.stash.effective_r, 4),
+        round(profile.house.u, 4),
+        round(profile.house.v, 4),
+        round(profile.house.effective_r, 4),
+        round(profile.island_radius, 4),
+        round(profile.island_exponent, 3),
+        profile.width,
+        profile.height,
+    )
+    with _CACHE_LOCK:
+        cached_route = _ROUTE_CACHE.get(route_key)
+        if cached_route is not None:
+            _ROUTE_CACHE.move_to_end(route_key)
+            _CACHE_STATS["route_hits"] += 1
+            pts_t, det = cached_route
+            return ([p_start, *pts_t[1:-1], p_end], det)
+        _CACHE_STATS["route_misses"] += 1
+
+    def _store_route(path_res: List[Tuple[float, float]], det: bool) -> Tuple[List[Tuple[float, float]], bool]:
+        with _CACHE_LOCK:
+            _ROUTE_CACHE[route_key] = (tuple(path_res), det)
+            _ROUTE_CACHE.move_to_end(route_key)
+            if len(_ROUTE_CACHE) > _ROUTE_CACHE_MAX:
+                _ROUTE_CACHE.popitem(last=False)
+        return (path_res, det)
+
     dx, dy = p_end[0] - p_start[0], p_end[1] - p_start[1]
     seg_len = math.hypot(dx, dy)
     if seg_len < 1e-6:
@@ -1574,7 +1783,7 @@ def route_around_stash(
                     best_score = score
                     best_path = cand
         if best_path is not None:
-            return (best_path, True)
+            return _store_route(best_path, True)
 
     # 2. Guaranteed-clear multi-waypoint circular arc around Stash (steps <= 28 deg)
     ang_a = math.atan2(p_start[1] - sv, p_start[0] - su)
@@ -1627,7 +1836,7 @@ def route_around_stash(
         arc_candidates.append((oob_pen + _path_len(pruned) + center_bias, pruned))
 
     arc_candidates.sort(key=lambda x: x[0])
-    return (arc_candidates[0][1], True)
+    return _store_route(arc_candidates[0][1], True)
 
 
 def _find_staging_spot(
@@ -1665,17 +1874,41 @@ def _find_staging_spot(
             th = 2.0 * math.pi * s / 64.0
             candidates.append((rim_r * math.cos(th), rim_r * math.sin(th)))
 
+    live_list = [
+        (pos[0], pos[1], radii[j])
+        for j, pos in live_pos.items()
+        if j != mover_idx and pos is not None
+    ]
+
+    # Pre-filter valid candidates once instead of re-evaluating superellipse_norm in every pass
+    strict_valid: List[Tuple[float, float, bool, float, float]] = []
+    for u, v in candidates:
+        if profile.is_valid_spot(u, v, r=mover_r, margin=0.001):
+            strict_valid.append(
+                (
+                    u,
+                    v,
+                    profile.in_bottom_drawer_zone(u, v),
+                    profile.stash_clearance(u, v, r=mover_r),
+                    math.hypot(u - ou, v - ov),
+                )
+            )
+
     def collides_live(u: float, v: float, pad: float) -> bool:
-        for j, pos in live_pos.items():
-            if j == mover_idx or pos is None:
-                continue
-            if math.hypot(u - pos[0], v - pos[1]) < mover_r + radii[j] + pad:
+        for lu, lv, lr in live_list:
+            lim = mover_r + lr + pad
+            dx = u - lu
+            dy = v - lv
+            if dx * dx + dy * dy < lim * lim:
                 return True
         return False
 
     def collides_targets(u: float, v: float, pad: float) -> bool:
         for tu, tv, tr in avoid_targets:
-            if math.hypot(u - tu, v - tv) < mover_r + tr + pad:
+            lim = mover_r + tr + pad
+            dx = u - tu
+            dy = v - tv
+            if dx * dx + dy * dy < lim * lim:
                 return True
         return False
 
@@ -1688,23 +1921,23 @@ def _find_staging_spot(
         (False, False, 0.001),
         (False, False, 0.0),
     ):
+        req_margin = min(0.004, max(0.001, pad))
         best_pt: Optional[Tuple[float, float]] = None
         best_score = float("inf")
-        for u, v in candidates:
-            if not profile.is_valid_spot(u, v, r=mover_r, margin=min(0.004, max(0.001, pad))):
+        for u, v, in_drawer, stash_d, origin_d in strict_valid:
+            if check_drawer and in_drawer:
                 continue
-            if check_drawer and profile.in_bottom_drawer_zone(u, v):
+            if req_margin > 0.001 and not profile.is_valid_spot(u, v, r=mover_r, margin=req_margin):
+                continue
+            score = origin_d + (0.25 if stash_d < 0.08 else 0.0)
+            if score >= best_score:
                 continue
             if collides_live(u, v, pad):
                 continue
             if check_targets and collides_targets(u, v, pad):
                 continue
-            # Prefer short move distance and safe margin from Stash
-            stash_d = profile.stash_clearance(u, v, r=mover_r)
-            score = math.hypot(u - ou, v - ov) + (0.25 if stash_d < 0.08 else 0.0)
-            if score < best_score:
-                best_score = score
-                best_pt = (u, v)
+            best_score = score
+            best_pt = (u, v)
         if best_pt is not None:
             return best_pt
 
@@ -2123,6 +2356,9 @@ def optimize_layout(
     if not placed_items:
         raise ValueError("No ornamentals provided to optimize.")
 
+    t_total_start = time.perf_counter()
+    cache_before = get_cache_stats()
+
     raw_cat_items = [pi.item for pi in placed_items]
     density_scale = compute_density_scale(raw_cat_items)
     working_placed: List[PlacedItem] = []
@@ -2137,33 +2373,58 @@ def optimize_layout(
             working_placed.append(pi)
 
     cat_items = [pi.item for pi in working_placed]
+    t_pat_start = time.perf_counter()
     slots = generate_pattern_slots(cat_items, pattern=pattern, profile=profile, symmetry=symmetry, plane=plane)
+    pattern_ms = (time.perf_counter() - t_pat_start) * 1000.0
     n = len(working_placed)
+
+    # Precompute slot screen projections and drawer-zone penalties once in O(N) instead of O(N^2)
+    t_cost_start = time.perf_counter()
+    slot_sx = [0.0] * n
+    slot_sy = [0.0] * n
+    slot_drawer_pen = [0.0] * n
+    slot_tiers = [0] * n
+    slot_cats = [""] * n
+    slot_cols = [""] * n
+    slot_rhints = [0.0] * n
+    for j, sl in enumerate(slots):
+        esx, esy = profile.island_to_screen(sl.u, sl.v)
+        slot_sx[j] = esx
+        slot_sy[j] = esy
+        slot_drawer_pen[j] = 75.0 if esy >= profile.bottom_drawer_y else 0.0
+        slot_tiers[j] = sl.expected_tier
+        slot_cats[j] = sl.expected_category
+        slot_cols[j] = sl.expected_color
+        slot_rhints[j] = sl.r_hint
 
     # Build role-aware + screen-drag-distance cost matrix for Hungarian matching
     cost_matrix: List[List[float]] = []
     naive_drag_px = 0.0
     for i, pi in enumerate(working_placed):
-        row: List[float] = []
-        sx_start, sy_start = profile.island_to_screen(pi.u, pi.v) if (pi.placed and pi.u is not None and pi.v is not None) else (profile.cx, profile.bottom_drawer_y)
-        for j, sl in enumerate(slots):
-            sx_end, sy_end = profile.island_to_screen(sl.u, sl.v)
-            dist_px = math.hypot(sx_end - sx_start, sy_end - sy_start)
+        it = pi.item
+        it_tier = it.height_tier
+        it_cat = it.category
+        it_col = it.color_family
+        it_r = it.footprint_radius
+        is_placed = pi.placed and pi.u is not None and pi.v is not None
+        sx_start, sy_start = profile.island_to_screen(pi.u, pi.v) if is_placed else (profile.cx, profile.bottom_drawer_y)
+        drag_weight = 1.0 if pi.placed else 0.15
+        row = [0.0] * n
+        for j in range(n):
+            dist_px = math.hypot(slot_sx[j] - sx_start, slot_sy[j] - sy_start)
             if i == j and pi.placed:
                 naive_drag_px += dist_px
-
-            # Role/tier/color harmony penalties scaled cleanly relative to screen pixel distance
-            tier_pen = abs(pi.item.height_tier - sl.expected_tier) * 260.0
-            cat_pen = 0.0 if pi.item.category == sl.expected_category else 190.0
-            color_pen = 0.0 if pi.item.color_family == sl.expected_color else 55.0
-            rad_pen = abs(pi.item.footprint_radius - sl.r_hint) * 2200.0
-            drawer_pen = 75.0 if profile.in_bottom_drawer_zone(sl.u, sl.v) else 0.0
-
-            drag_weight = 1.0 if pi.placed else 0.15
-            row.append(dist_px * drag_weight + tier_pen + cat_pen + color_pen + rad_pen + drawer_pen)
+            tier_pen = abs(it_tier - slot_tiers[j]) * 260.0
+            cat_pen = 0.0 if it_cat == slot_cats[j] else 190.0
+            color_pen = 0.0 if it_col == slot_cols[j] else 55.0
+            rad_pen = abs(it_r - slot_rhints[j]) * 2200.0
+            row[j] = dist_px * drag_weight + tier_pen + cat_pen + color_pen + rad_pen + slot_drawer_pen[j]
         cost_matrix.append(row)
+    cost_matrix_ms = (time.perf_counter() - t_cost_start) * 1000.0
 
+    t_hung_start = time.perf_counter()
     assignment, total_cost = hungarian_min_cost(cost_matrix)
+    hungarian_ms = (time.perf_counter() - t_hung_start) * 1000.0
 
     # Final exact-radius collision polish pass on the assigned item->slot pairs
     assigned_coords = [(slots[assignment[i]].u, slots[assignment[i]].v) for i in range(n)]
@@ -2172,6 +2433,7 @@ def optimize_layout(
     relax_margin = max(0.003, 0.012 * density_scale)
     relax_iters = min(720, max(420, 300 + n * 2))
 
+    t_relax_start = time.perf_counter()
     polished = relax_positions(
         coords=assigned_coords,
         anchors=assigned_anchors,
@@ -2180,13 +2442,21 @@ def optimize_layout(
         margin=relax_margin,
         max_iters=relax_iters,
     )
+    polish_relax_ms = (time.perf_counter() - t_relax_start) * 1000.0
 
     matched_records: List[Dict[str, Any]] = []
     optimized_direct_px = 0.0
+    min_house_cl = float("inf")
+    min_stash_cl = float("inf")
+    anchor_drift_sum = 0.0
     for i, pi in enumerate(working_placed):
         sl = slots[assignment[i]]
         tu, tv = polished[i]
         tsx, tsy = profile.island_to_screen(tu, tv)
+        ri = assigned_radii[i]
+        min_house_cl = min(min_house_cl, profile.house_clearance(tu, tv, r=ri))
+        min_stash_cl = min(min_stash_cl, profile.stash_clearance(tu, tv, r=ri))
+        anchor_drift_sum += math.hypot(tu - sl.anchor_u, tv - sl.anchor_v)
         if pi.placed and pi.u is not None and pi.v is not None:
             ssx, ssy = profile.island_to_screen(pi.u, pi.v)
             optimized_direct_px += math.hypot(tsx - ssx, tsy - ssy)
@@ -2206,7 +2476,25 @@ def optimize_layout(
             }
         )
 
+    min_pair_cl = float("inf")
+    for i in range(n):
+        ui, vi = polished[i]
+        ri = assigned_radii[i]
+        for j in range(i + 1, n):
+            uj, vj = polished[j]
+            cl = math.hypot(ui - uj, vi - vj) - (ri + assigned_radii[j])
+            if cl < min_pair_cl:
+                min_pair_cl = cl
+
+    t_seq_start = time.perf_counter()
     seq = sequence_moves(matched_records, profile=profile, live_margin=max(0.0015, 0.004 * density_scale))
+    sequence_ms = (time.perf_counter() - t_seq_start) * 1000.0
+    total_solve_ms = (time.perf_counter() - t_total_start) * 1000.0
+    cache_after = get_cache_stats()
+
+    mean_drift = anchor_drift_sum / max(1, n)
+    symmetry_score = round(max(0.0, min(100.0, 100.0 * (1.0 - mean_drift / 0.25))), 1)
+
     pct_saved = (
         round(100.0 * (naive_drag_px - optimized_direct_px) / naive_drag_px, 1)
         if naive_drag_px > 1.0
@@ -2216,6 +2504,23 @@ def optimize_layout(
     seq["metrics"]["optimized_direct_px"] = round(optimized_direct_px, 1)
     seq["metrics"]["drag_distance_saved_pct"] = pct_saved
     seq["metrics"]["assignment_objective"] = round(total_cost, 1)
+    seq["metrics"]["telemetry"] = {
+        "total_solve_ms": round(total_solve_ms, 2),
+        "pattern_ms": round(pattern_ms, 2),
+        "cost_matrix_ms": round(cost_matrix_ms, 2),
+        "hungarian_ms": round(hungarian_ms, 2),
+        "polish_relax_ms": round(polish_relax_ms, 2),
+        "sequence_ms": round(sequence_ms, 2),
+        "density_scale": round(density_scale, 4),
+        "min_pairwise_clearance": round(min_pair_cl, 5) if min_pair_cl != float("inf") else None,
+        "min_house_clearance": round(min_house_cl, 5) if min_house_cl != float("inf") else None,
+        "min_stash_clearance": round(min_stash_cl, 5) if min_stash_cl != float("inf") else None,
+        "mean_anchor_drift": round(mean_drift, 5),
+        "symmetry_score": symmetry_score,
+        "pattern_cache_hit": cache_after["pattern_hits"] > cache_before["pattern_hits"],
+        "route_cache_hits_delta": cache_after["route_hits"] - cache_before["route_hits"],
+        "route_cache_misses_delta": cache_after["route_misses"] - cache_before["route_misses"],
+    }
 
     placements_out = []
     for rec in matched_records:
@@ -3525,6 +3830,65 @@ def cmd_env(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Run read-only catalog, environment, cache, and 7-pattern latency diagnostics."""
+    env = detect_environment()
+    catalog_path = Path(args.catalog)
+    catalog = Catalog.load(catalog_path)
+    profile = build_device_profile(device=args.device, resolution=args.resolution)
+    sample_spec = parse_items_spec(
+        "Lamp Post:6, Owl Statue:4, Moonflower:10, Glowing Fern:4, Apple Tree:4",
+        catalog,
+    )
+    placed = expand_spec_to_placed_items(sample_spec, profile=profile, simulate_scattered=True, seed=42)
+
+    pattern_bench: Dict[str, Any] = {}
+    all_ok = True
+    for pat in PATTERN_INFO:
+        res = optimize_layout(placed, pattern=pat, profile=profile, symmetry=6, plane="island")
+        tel = res["metrics"]["telemetry"]
+        ok = (
+            res["metrics"]["seeds_reverted"] == 0
+            and (tel["min_pairwise_clearance"] is None or tel["min_pairwise_clearance"] >= -0.001)
+            and (tel["min_stash_clearance"] is None or tel["min_stash_clearance"] >= -0.001)
+            and (tel["min_house_clearance"] is None or tel["min_house_clearance"] >= -0.001)
+        )
+        if not ok:
+            all_ok = False
+        pattern_bench[pat] = {
+            "ok": ok,
+            "active_moves": res["metrics"]["active_moves"],
+            "cycles_broken": res["metrics"]["cycles_broken"],
+            "stash_detours": res["metrics"]["stash_detours"],
+            "solve_ms": tel["total_solve_ms"],
+            "symmetry_score": tel["symmetry_score"],
+            "min_pairwise_clearance": tel["min_pairwise_clearance"],
+        }
+
+    report = {
+        "version": __version__,
+        "status": "ok" if all_ok else "error",
+        "catalog_path": str(catalog_path),
+        "catalog_items": len(catalog.items),
+        "environment": env,
+        "cache_stats": get_cache_stats(),
+        "patterns": pattern_bench,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Froggy Geo Studio v{__version__} Diagnostics ({report['status'].upper()})")
+        print(f"Catalog  : {len(catalog.items)} items loaded from {catalog_path.name}")
+        print(f"Runtime  : {env['runtime']} (Python {env['python_version']}, adb={'yes' if env['adb_path'] else 'no'})")
+        for pat, info in pattern_bench.items():
+            badge = "OK" if info["ok"] else "FAIL"
+            print(
+                f"  [{badge}] {pat:13s} {info['solve_ms']:6.2f} ms | moves={info['active_moves']:2d} "
+                f"| sym={info['symmetry_score']:5.1f} | min_cl={info['min_pairwise_clearance']}"
+            )
+    return 0 if all_ok else 1
+
+
 def _print_quick_card() -> None:
     print("+--------------------------------------------+")
     print(f"|   FROGGY GEO STUDIO v{__version__:<6} (Pixel 11 Pro)  |")
@@ -3760,6 +4124,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_env = sub.add_parser("env", help="Inspect detected Android AVF / Termux / Linux runtime environment.")
     p_env.set_defaults(func=cmd_env)
+
+    p_doc = sub.add_parser("doctor", help="Run catalog, cache, and 7-pattern optimizer latency diagnostics.")
+    p_doc.add_argument("--device", default="pixel-11-pro")
+    p_doc.add_argument("--resolution", default=None)
+    p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON.")
+    p_doc.set_defaults(func=cmd_doctor)
 
     return parser
 

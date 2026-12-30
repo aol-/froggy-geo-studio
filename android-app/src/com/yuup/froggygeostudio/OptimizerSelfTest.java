@@ -946,6 +946,73 @@ public final class OptimizerSelfTest {
                 + targets.size() + ", spawned=" + spawned.size() + ", 12/12 6x2 bag slots detected!)");
     }
 
+    private static void testRoutePatternCachingAndTelemetry() {
+        FroggyCore.clearCaches();
+        FroggyCore.IslandProfile prof = FroggyCore.buildDeviceProfile(1344, 2992);
+
+        // 1. Route cache hit & immutability guard
+        double[] st = new double[] { 0.28, -0.58 };
+        double[] en = new double[] { 0.80, -0.02 };
+        FroggyCore.StashRoute r1 = FroggyCore.routeAroundStash(st, en, 0.065, prof);
+        assertTrue(r1.detoured, "Expected first routeAroundStash to detour");
+        assertTrue(FroggyCore.getRouteCacheMisses() == 1, "Expected 1 route cache miss");
+        assertTrue(FroggyCore.getRouteCacheHits() == 0, "Expected 0 route cache hits");
+        // Mutate returned waypoint to verify cache stores defensive copies
+        double origMidU = r1.waypointsIsland.get(1)[0];
+        r1.waypointsIsland.get(1)[0] = 999.0;
+
+        FroggyCore.StashRoute r2 = FroggyCore.routeAroundStash(st, en, 0.065, prof);
+        assertTrue(FroggyCore.getRouteCacheHits() == 1, "Expected route cache hit on repeat route");
+        assertTrue(Math.abs(r2.waypointsIsland.get(1)[0] - origMidU) < 1e-9,
+                "Route cache was poisoned by caller mutation!");
+
+        // 2. Pattern cache hit + telemetry fields on OptimizationPlan
+        List<FroggyCore.PlacedItem> items = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            FroggyCore.ItemSpec spec = new FroggyCore.ItemSpec(
+                    "cache_" + i, "Cache Item " + i, (i % 2 == 0) ? "day_flora" : "statue",
+                    "day", 0.060, i % 3, (i % 2 == 0) ? "gold" : "cyan", true
+            );
+            items.add(new FroggyCore.PlacedItem("cuid_" + i, spec, false, 0.0, 0.0));
+        }
+        FroggyCore.OptimizationPlan p1 = FroggyCore.optimizeLayout(items, "concentric", prof, 6, "island");
+        FroggyCore.OptimizationPlan p2 = FroggyCore.optimizeLayout(items, "concentric", prof, 6, "island");
+        assertTrue(p1.patternCacheHits == 0 && p2.patternCacheHits == 1,
+                "Expected pattern cache hit on repeated optimizeLayout");
+        assertTrue(p1.solveTimeMs >= 0.0 && p2.solveTimeMs >= 0.0, "Expected non-negative solveTimeMs telemetry");
+        assertTrue(p1.minPairwiseClearance >= 0.005, "Expected positive pairwise clearance: " + p1.minPairwiseClearance);
+        assertTrue(p1.minStashClearance >= 0.005, "Expected positive stash clearance: " + p1.minStashClearance);
+        assertTrue(p1.densityScale > 0.0 && p1.densityScale <= 1.0, "Invalid densityScale telemetry");
+
+        // 3. Changing islandExponent must separate both route and pattern cache keys + diagonal boundary check
+        FroggyCore.IslandProfile profExp2 = new FroggyCore.IslandProfile(
+                prof.name, prof.width, prof.height,
+                prof.cx, prof.cy, prof.sx, prof.sy,
+                prof.topHeaderY, prof.bottomDrawerY,
+                new FroggyCore.CircleObstacle(prof.house.u, prof.house.v, prof.house.r, prof.house.buffer),
+                new FroggyCore.CircleObstacle(prof.stash.u, prof.stash.v, prof.stash.r, prof.stash.buffer),
+                prof.islandRadius, 2.0
+        );
+        double lim = profExp2.islandRadius - 0.004;
+        double diagOut = (lim / Math.sqrt(2.0)) + 1e-12;
+        assertTrue(!profExp2.isInsideIsland(diagOut, diagOut, 0.0, 0.004),
+                "Superellipse diagonal slightly outside limit must not fast-accept");
+        long prevRouteMisses = FroggyCore.getRouteCacheMisses();
+        long prevPatMisses = FroggyCore.getPatternCacheMisses();
+        FroggyCore.routeAroundStash(st, en, 0.065, profExp2);
+        FroggyCore.optimizeLayout(items, "concentric", profExp2, 6, "island");
+        assertTrue(FroggyCore.getRouteCacheMisses() == prevRouteMisses + 1,
+                "Expected route cache miss when islandExponent changes");
+        assertTrue(FroggyCore.getPatternCacheMisses() == prevPatMisses + 1,
+                "Expected pattern cache miss when islandExponent changes");
+
+        passed++;
+        System.out.println("[PASS] testRoutePatternCachingAndTelemetry (routeHits=" + FroggyCore.getRouteCacheHits()
+                + ", patHits=" + FroggyCore.getPatternCacheHits()
+                + ", cold=" + String.format("%.1fms", p1.solveTimeMs)
+                + ", warm=" + String.format("%.1fms", p2.solveTimeMs) + ")");
+    }
+
     public static void main(String[] args) {
         testHungarianBruteForce();
         testAllSevenPatternsBothPlanes();
@@ -959,6 +1026,7 @@ public final class OptimizerSelfTest {
         testSaturated220AllPlacedItemsNeverThrows();
         testClosedGradientIslandWithYellowItemsAndToggleVerification();
         testCurrencySparklesSpawnedTokensAnd12SlotInventorySweep();
+        testRoutePatternCachingAndTelemetry();
         System.out.println("ALL " + passed + " FROGGY CORE SELF-TESTS PASSED!");
     }
 }
